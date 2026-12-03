@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from futures_app.common import ROOT, now_china
 from futures_app.broker import PaperBroker
+from futures_app.global_market import FACTORS
 from futures_app.service import TradingService
 from futures_app.strategy import build_context
 from test_daily_rules import daily_result, market_snapshot
@@ -43,6 +44,8 @@ class Broker:
         return {"status": "executed", "reason": "synthetic"}
 
     def record_event(self, *_args): pass
+    def events(self, limit): return []
+    def history(self, limit): return {}
     def close(self): pass
 
 
@@ -60,6 +63,9 @@ class Analyst:
 
     def analyze(self, *_args):
         raise AssertionError("Daily mode must execute rules directly")
+
+    def usage_today(self): return {}
+    def recent_decisions(self, limit): return []
 
 
 class GlobalFeed:
@@ -191,6 +197,113 @@ class DailyServiceTests(unittest.TestCase):
         self.assertEqual(self.broker.executions[0]["action"], "close")
         self.assertEqual(self.broker.executions[0]["strategy_version"], "trend-v1")
         self.finish_generation()
+
+    def test_incomplete_market_recovers_across_restarts_without_changing_rule_evidence(self):
+        start = dt.datetime(2026, 12, 3, 8, 50, tzinfo=now_china().tzinfo)
+        day = start.date().isoformat()
+        identifiers = {factor[0] for factor in FACTORS}
+
+        def observation(minute, available):
+            stamp = (start + dt.timedelta(minutes=minute)).isoformat()
+            rows = [{"id": key, "status": "available", "observed_at": stamp, "value": 25}
+                    if key in available else {"id": key, "status": "unavailable"} for key in identifiers]
+            return {"as_of": stamp, "factors": rows, "available_count": len(available)}
+
+        original = observation(0, {"vix"})
+        rules = self.service.daily_rules
+        daily = rules.finish(day, rules.claim(day), original, daily_result())
+        responses = [observation(16, {"sp500"}), observation(32, set()),
+                     observation(48, identifiers - {"sp500", "vix"})]
+
+        def refresh(minute):
+            with patch("futures_app.service.now_china", return_value=start + dt.timedelta(minutes=minute)):
+                self.assertEqual(self.service.request_daily_rules()["status"], "ok")
+                if self.service._market_worker:
+                    self.service._market_worker.join(timeout=2)
+                return self.service.state()["strategy"]
+
+        with patch.object(self.service.global_feed, "collect", side_effect=responses) as collect:
+            self.assertNotIn("latest_market", refresh(5))
+            partial = refresh(16)["latest_market"]
+            self.assertEqual(partial["available_count"], 2)
+            self.assertEqual(refresh(32)["latest_market"], partial)
+            self.assertEqual(collect.call_count, 2)
+        self.service.stop()
+        self.service = self.make_service()
+        with patch.object(self.service.global_feed, "collect", return_value=responses[-1]) as collect:
+            self.assertEqual(refresh(33)["latest_market"], partial)
+            collect.assert_not_called()
+            complete = refresh(48)
+            self.assertEqual(complete["latest_market"]["available_count"], len(FACTORS))
+            self.assertEqual(complete["daily"], daily)
+            self.assertEqual(complete["daily"]["market"], original)
+            self.assertEqual(complete["current"]["version"], daily["strategy"]["version"])
+            self.assertEqual(refresh(90)["latest_market"], complete["latest_market"])
+            collect.assert_called_once()
+        self.assertEqual(self.broker.executions, [])
+        self.assertEqual(self.analyst.calls, 0)
+
+    def test_exhausted_fallback_recovers_quotes_and_shares_a_manual_retry(self):
+        now = now_china()
+        day = now.date().isoformat()
+        original = {**market_snapshot(), "as_of": (now - dt.timedelta(hours=1)).isoformat()}
+        failed = {"status": "failed", "error_code": "MODEL_TIMEOUT"}
+        rules = self.service.daily_rules
+        rules.finish(day, rules.claim(day), original, failed)
+        with patch.object(self.service.global_feed, "collect") as collect:
+            self.service.request_daily_rules()
+            collect.assert_not_called()
+            self.assertIsNone(self.service._market_worker)
+        while rules.state(day)["attempts"] < rules.settings["max_attempts_per_day"]:
+            fallback = rules.finish(day, rules.claim(day, force=True), original, failed)
+
+        partial = {"as_of": now.isoformat(), "available_count": 1,
+                   "factors": [{"id": "sp500", "status": "available", "value": 6000}]}
+        with patch.object(self.service.global_feed, "collect", return_value=partial):
+            self.service.request_daily_rules()
+            self.service._market_worker.join(timeout=2)
+        state = self.service.state()["strategy"]
+        self.assertEqual(state["daily"], fallback)
+        self.assertEqual(state["latest_market"]["available_count"], 2)
+        self.assertEqual(self.analyst.calls, 0)
+
+        entered, joined, release = threading.Event(), threading.Event(), threading.Event()
+        next_attempt = now + dt.timedelta(minutes=16)
+        fresh = {**market_snapshot(), "as_of": next_attempt.isoformat()}
+
+        def slow_fetch():
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return fresh
+
+        with patch("futures_app.service.now_china", return_value=next_attempt), \
+                patch.object(self.service.global_feed, "collect", side_effect=slow_fetch) as collect, \
+                patch.object(self.analyst, "generate_daily_rules", return_value=daily_result([])) as generate:
+            self.service.request_daily_rules()
+            self.assertTrue(entered.wait(2))
+            wait_result = self.service._market_fetch.result
+
+            def wait_for_same_quotes():
+                joined.set()
+                return wait_result()
+
+            with patch.object(self.service._market_fetch, "result", side_effect=wait_for_same_quotes):
+                self.service.request_daily_rules(force=True)
+                try:
+                    self.assertTrue(joined.wait(2))
+                    self.assertNotIn("latest_market", self.service.state()["strategy"])
+                finally:
+                    release.set()
+                self.finish_generation()
+                self.service._market_worker.join(timeout=2)
+            state = self.service.state()["strategy"]
+            self.assertEqual(state["daily"]["status"], "ready")
+            self.assertEqual(state["daily"]["market"], fresh)
+            self.assertNotEqual(state["daily"]["generated_at"], fallback["generated_at"])
+            self.assertEqual(state["current"]["version"], fallback["strategy"]["version"])
+            self.assertNotIn("latest_market", state)
+            collect.assert_called_once()
+            generate.assert_called_once()
 
     def test_missing_global_data_activates_base_and_next_day_generates_again(self):
         with patch.object(self.service.global_feed, "collect", return_value={"available_count": 0}):

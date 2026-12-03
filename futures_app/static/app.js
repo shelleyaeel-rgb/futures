@@ -426,9 +426,10 @@
     $('evolution-steps').hidden = dailyMode;
     $('strategy').parentElement.classList.toggle('daily-strategy-layout', dailyMode);
     const parametersOpen = $('strategy-candidates').querySelector('.daily-parameters')?.open ?? true;
+    const originalMarketOpen = $('strategy-candidates').querySelector('.original-market')?.open ?? false;
     const container = $('strategy-candidates'); container.replaceChildren();
     if (dailyMode) {
-      renderDailyStrategy(strategy, container, parametersOpen);
+      renderDailyStrategy(strategy, container, parametersOpen, originalMarketOpen);
       return;
     }
     const candidates = array(first(strategy.candidates, strategy.pending_candidates));
@@ -449,7 +450,7 @@
     text('strategy-state', plain(first(strategy.last_review?.message, strategy.last_review?.reason, strategy.last_event, strategy.last_update_message, strategy.rollback_reason)) || '仓位、亏损上限与成本假设独立于策略优化。');
   }
 
-  function renderDailyStrategy(strategy, container, parametersOpen) {
+  function renderDailyStrategy(strategy, container, parametersOpen, originalMarketOpen) {
     const daily = strategy.daily;
     const base = { ...strategy.base.parameters, ...strategy.base.execution };
     const current = { ...strategy.current.parameters, ...strategy.current.execution };
@@ -472,45 +473,61 @@
     container.append(el('p', 'daily-meta', daily.status === 'ready'
       ? (daily.changes.length ? '今日调整 ' + daily.changes.length + ' 项参数。' : '今日采用 v2 基础参数。')
       : daily.message));
-    const factors = array(daily.market?.factors);
-    if (factors.length) {
-      container.append(el('h3', 'daily-subheading', '全球市场快照'), el('p', 'daily-meta', '获取于 ' + time(daily.market.as_of, true) + ' · 以下报价时间均为北京时间'));
-      const grid = el('div', 'factor-grid');
-      for (const factor of factors) {
-        const item = el('article', 'factor-card');
-        item.append(el('h4', '', factor.name));
-        const value = num(factor.value);
-        const change = num(factor.change_pct);
-        const factorFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: factor.id === 'usdcnh' ? 4 : 3 });
-        item.append(el('strong', '', value === null ? '暂缺' : factorFormat.format(value) + ' ' + factor.unit));
-        item.append(el('span', change > 0 ? 'positive' : change < 0 ? 'negative' : '', change === null ? '日变动未知' : '日变动 ' + (change > 0 ? '+' : '') + money(change) + '%'));
-        const fiveSessionChange = num(factor.five_session_change_pct);
-        if (fiveSessionChange !== null) item.append(el('p', '', '近5个交易时段 ' + (fiveSessionChange > 0 ? '+' : '') + money(fiveSessionChange) + '%'));
-        item.append(el('p', '', time(factor.observed_at, true) + ' · ' + ({ available: '可用', stale: '已过时', unavailable: '获取失败' }[factor.status] || '待核验')));
-        if (num(factor.age_hours) !== null) item.append(el('p', '', '距获取时间 ' + factor.age_hours + ' 小时'));
-        const source = el('a', 'factor-source', factor.provider === 'sina' ? '新浪财经 ↗' : 'Yahoo Finance ↗');
-        try {
-          const url = new URL(factor.source_url);
-          if (url.protocol === 'https:' && ['hq.sinajs.cn', 'query1.finance.yahoo.com'].includes(url.hostname)) {
-            source.href = url.href; source.target = '_blank'; source.rel = 'noopener noreferrer';
-          }
-        } catch (_) { /* Keep the provider label when no valid source URL is available. */ }
-        item.append(source); grid.append(item);
-      }
-      container.append(grid);
+    const original = daily.market;
+    const latest = strategy.latest_market || original;
+    if (array(latest?.factors).length) {
+      const total = latest.factors.length;
+      const available = latest.factors.filter(factor => factor.status === 'available').length;
+      container.append(el('h3', 'daily-subheading', '全球市场快照'), el('p', 'daily-meta',
+        `${available}/${total} 项可用 · ` + (strategy.latest_market ? '最近补采于 ' : '生成规则时采集于 ') + time(latest.as_of, true) + ' · 报价时间均为北京时间'));
+      container.append(marketFactors(latest.factors));
+    }
+    if (strategy.latest_market && array(original?.factors).length) {
+      const archive = el('details', 'daily-parameters original-market');
+      archive.open = originalMarketOpen;
+      archive.append(el('summary', '', '查看生成规则时的快照 · ' + time(original.as_of, true)), marketFactors(original.factors));
+      container.append(archive);
     }
     if (array(daily.evidence).length) {
-      container.append(el('h3', 'daily-subheading', '判断依据'));
+      container.append(el('h3', 'daily-subheading', '生成规则时的判断依据'));
       const evidence = el('ul', 'daily-evidence');
       for (const item of daily.evidence) {
-        const factor = factors.find((value) => value.id === item.factor);
+        const factor = array(original?.factors).find((value) => value.id === item.factor);
         evidence.append(el('li', '', (factor?.name || item.factor) + ' · ' + item.interpretation));
       }
       container.append(evidence);
     }
-    const limits = [...new Set([...array(daily.market?.limitations), ...array(daily.limitations)])];
-    if (limits.length) container.append(el('p', 'daily-limitations', limits.join(' ')));
+    const limits = [...new Set([...array(original?.limitations), ...array(daily.limitations)])];
+    if (limits.length) container.append(el('p', 'daily-limitations', '生成规则时的数据限制：' + limits.join(' ')));
     text('strategy-state', daily.message + (daily.valid_until ? ' 适用至 ' + time(daily.valid_until, true) + '。' : ''));
+  }
+
+  function marketFactors(factors) {
+    const grid = el('div', 'factor-grid');
+    const providers = { sina: '新浪财经', yahoo: 'Yahoo Finance', cboe: 'Cboe', eastmoney: '东方财富' };
+    for (const factor of factors) {
+      const item = el('article', 'factor-card');
+      item.append(el('h4', '', factor.name));
+      const value = num(factor.value);
+      const change = num(factor.change_pct);
+      const factorFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: factor.id === 'usdcnh' ? 4 : 3 });
+      item.append(el('strong', '', value === null ? '暂缺' : factorFormat.format(value) + ' ' + factor.unit));
+      item.append(el('span', change > 0 ? 'positive' : change < 0 ? 'negative' : '', change === null ? '日变动未知' : '日变动 ' + (change > 0 ? '+' : '') + money(change) + '%'));
+      const fiveSessionChange = num(factor.five_session_change_pct);
+      if (fiveSessionChange !== null) item.append(el('p', '', '近5个交易时段 ' + (fiveSessionChange > 0 ? '+' : '') + money(fiveSessionChange) + '%'));
+      item.append(el('p', '', time(factor.observed_at, true) + ' · ' + ({ available: '可用', stale: '已过时', unavailable: '获取失败' }[factor.status] || '待核验')));
+      if (num(factor.age_hours) !== null) item.append(el('p', '', '距获取时间 ' + factor.age_hours + ' 小时'));
+      const source = el('a', 'factor-source', providers[factor.provider] || '数据来源');
+      try {
+        const url = new URL(factor.source_url);
+        if (url.protocol === 'https:' && ['hq.sinajs.cn', 'query1.finance.yahoo.com', 'query2.finance.yahoo.com', 'cdn.cboe.com', 'push2.eastmoney.com'].includes(url.hostname)) {
+          source.href = url.href; source.target = '_blank'; source.rel = 'noopener noreferrer';
+          source.append(' ↗');
+        }
+      } catch (_) { /* Keep the provider label when no valid source URL is available. */ }
+      item.append(source); grid.append(item);
+    }
+    return grid;
   }
 
   function renderReviews(input) {

@@ -3,6 +3,7 @@ import io
 import json
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from futures_app.common import CHINA
 from futures_app.global_market import FACTORS, GlobalMarketFeed, parse_sina, parse_yahoo
@@ -50,3 +51,25 @@ class GlobalMarketTests(unittest.TestCase):
         result["timestamp"] = [self.now.timestamp() - (6 - i) * 86400 for i in range(8)]
         result["indicators"]["quote"][0]["close"] = [6000, 6010, None, 6020, 6030, 6040, 6100, 99999]
         self.assertAlmostEqual(parse_yahoo(self.data, "ES=F")["five_session_change_pct"], (6100 / 6000 - 1) * 100)
+
+    def test_failed_yahoo_uses_independent_quote_with_its_own_source(self):
+        body = 'var hq_str_hf_ES="6100,,6100,6101,6105,6080,10:00:00,6090,6095,0,5,6,2026-11-17,标普500指数期货,0";'
+        with patch("urllib.request.urlopen", side_effect=[HTTPError("", 429, "", {}, None),
+                                                           io.BytesIO(body.encode("gb18030"))]) as request:
+            item = GlobalMarketFeed()._fetch(FACTORS[1], self.now)
+        self.assertEqual((item["status"], item["provider"], item["symbol"]), ("available", "sina", "hf_ES"))
+        self.assertEqual(item["observed_at"], self.now.isoformat())
+        self.assertEqual(item["source_attempts"][0]["result"], "HTTP_429")
+        self.assertEqual(request.call_count, 2)
+
+    def test_stale_primary_and_invalid_secondary_still_try_the_other_yahoo_host(self):
+        fresh = json.dumps(self.data).encode()
+        self.data["chart"]["result"][0]["meta"]["regularMarketTime"] -= 6 * 86400
+        stale = json.dumps(self.data).encode()
+        for last, expected in ((fresh, "available"), (b"{}", "stale")):
+            with patch("urllib.request.urlopen", side_effect=[io.BytesIO(stale), io.BytesIO(b"bad quote"),
+                                                               io.BytesIO(last)]):
+                item = GlobalMarketFeed()._fetch(FACTORS[1], self.now)
+            self.assertEqual(item["status"], expected)
+            host = "query2" if expected == "available" else "query1"
+            self.assertTrue(item["source_url"].startswith(f"https://{host}.finance.yahoo.com/"))

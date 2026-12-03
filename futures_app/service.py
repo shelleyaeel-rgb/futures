@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from concurrent.futures import Future
 import datetime as dt
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from .common import ROOT, connect_db, iso_now, now_china, parse_time, safe_json
 from .evolution import StrategyEvolution
 from .feed import MarketFeed
 from .daily_rules import DAILY_BOUNDS, DailyRules
-from .global_market import GlobalMarketFeed
+from .global_market import FACTORS, GlobalMarketFeed
 from .strategy import baseline_decision, build_context
 
 
@@ -58,6 +59,10 @@ class TradingService:
         self._last_error_time = 0.0
         self._last_review_check = 0.0
         self._last_daily_check = 0.0
+        row = self.db.execute("SELECT value FROM app_settings WHERE key='market_supplement'").fetchone()
+        self._market_supplement = json.loads(row[0]) if row else {}
+        self._market_worker: threading.Thread | None = None
+        self._market_fetch: Future | None = None
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
@@ -75,9 +80,11 @@ class TradingService:
         self.feed.stop()
         if hasattr(self, "_thread"):
             self._thread.join(timeout=5)
-        for thread in self._threads:
+        with self._lock:
+            workers = self._threads + ([self._market_worker] if self._market_worker else [])
+        for thread in workers:
             thread.join(timeout=2)
-        if any(thread.is_alive() for thread in self._threads):
+        if any(thread.is_alive() for thread in workers):
             return  # Process exit ends daemon jobs; never close their DB mid-transaction.
         for component in (self.broker, self.analyst, self.evolution):
             if hasattr(component, "close"):
@@ -272,6 +279,95 @@ class TradingService:
 
         return self._launch_model_job(task, "正在审核信号" if signal_only else "正在分析")
 
+    def _save_market_supplement(self, supplement: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO app_settings VALUES('market_supplement',?)",
+                        (json.dumps(supplement, ensure_ascii=False),))
+        self.db.commit()
+        self._market_supplement = supplement
+
+    @staticmethod
+    def _market_generation(daily: dict) -> list:
+        return [daily["strategy"]["version"], daily.get("generated_at")]
+
+    def _fetch_global_market(self) -> dict:
+        # A manual rule retry may need the same public quotes as an in-flight supplement.
+        with self._lock:
+            pending = self._market_fetch
+            if pending is None:
+                self._market_fetch = Future()
+                request = self._market_fetch
+        if pending is not None:
+            return pending.result()
+        try:
+            result = self.global_feed.collect()
+            request.set_result(result)
+            return result
+        except Exception as exc:
+            request.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                self._market_fetch = None
+
+    def _supplement_market(self, daily: dict) -> None:
+        generation = self._market_generation(daily)
+        with self._lock:
+            if self._stop.is_set() or (self._market_worker and self._market_worker.is_alive()):
+                return
+            if daily["status"] == "fallback" and self._model_lock.locked():
+                return
+            saved = self._market_supplement if self._market_supplement.get("generation") == generation else {}
+            market = saved.get("market") or daily.get("market") or {}
+            available = {row["id"] for row in market.get("factors", []) if row.get("status") == "available"}
+            if all(identifier in available for identifier, *_ in FACTORS):
+                return
+            last = parse_time(saved.get("attempt_at") or market.get("as_of") or daily.get("generated_at"))
+            now = now_china()
+            if last and (now - last).total_seconds() < 900:
+                return
+            attempt = {**saved, "generation": generation, "attempt_at": now.isoformat()}
+            self._save_market_supplement(attempt)
+
+            self._market_worker = threading.Thread(target=self._collect_supplement, args=(daily["trading_day"], attempt, market),
+                                                   name="global-market-supplement", daemon=True)
+            self._market_worker.start()
+
+    def _collect_supplement(self, day: str, attempt: dict, previous: dict) -> None:
+        try:
+            fresh = self._fetch_global_market()
+        except (OSError, ValueError, RuntimeError):
+            return
+        if not fresh.get("available_count"):
+            return
+
+        # Preserve earlier recoveries when sources fail intermittently, but recheck their age.
+        as_of = parse_time(fresh.get("as_of")) or now_china()
+        max_age = self.config["daily_rules"].get("max_observation_age_hours", 120) * 3600
+        factors = {}
+        for row in previous.get("factors", []):
+            observed = parse_time(row.get("observed_at"))
+            if observed:
+                age = max(0, (as_of - observed).total_seconds())
+                row = {**row, "age_hours": round(age / 3600, 2)}
+                if age > max_age:
+                    row["status"] = "stale"
+            factors[row["id"]] = row
+        quality = {"unavailable": 0, "stale": 1, "available": 2}
+        for row in fresh.get("factors", []):
+            prior = factors.get(row["id"], {})
+            new_rank = (quality.get(row.get("status"), 0), row.get("observed_at") or "")
+            old_rank = (quality.get(prior.get("status"), 0), prior.get("observed_at") or "")
+            if new_rank >= old_rank:
+                factors[row["id"]] = row
+        snapshot = {"as_of": as_of.isoformat(), "factors": list(factors.values()),
+                    "available_count": sum(row.get("status") == "available" for row in factors.values())}
+        with self._lock:
+            if self._stop.is_set():
+                return
+            current = self.daily_rules.state(day)
+            if current["status"] != "generating" and self._market_generation(current) == attempt["generation"]:
+                self._save_market_supplement({**attempt, "market": snapshot})
+
     def request_daily_rules(self, *, force: bool = False) -> dict:
         calendar = self.calendar.context()
         if not calendar.get("is_trading_day") or not calendar.get("calendar_verified"):
@@ -279,9 +375,12 @@ class TradingService:
         day = now_china().date().isoformat()
         daily = self.daily_rules.state(day)
         if daily["status"] == "ready":
+            self._supplement_market(daily)
             return {"status": "ok", "message": "已复用今日规则 " + daily["strategy"]["version"]}
-        if not force and (daily.get("next_attempt_at", 0) > time.time()
-                          or (daily["status"] != "generating" and daily["attempts"] >= self.config["daily_rules"].get("max_attempts_per_day", 3))):
+        if not force and daily["status"] == "fallback" and daily["attempts"] >= self.config["daily_rules"].get("max_attempts_per_day", 3):
+            self._supplement_market(daily)
+            return {"status": "skipped", "message": daily["message"]}
+        if not force and daily.get("next_attempt_at", 0) > time.time():
             return {"status": "skipped", "message": daily["message"]}
 
         def task():
@@ -290,7 +389,7 @@ class TradingService:
                 return
             market = {}
             try:
-                market = self.global_feed.collect()
+                market = self._fetch_global_market()
                 key = get_secret("OPENAI_API_KEY")
                 if not market.get("available_count"):
                     response = {"status": "failed", "error_code": "GLOBAL_MARKET_UNAVAILABLE"}
@@ -442,6 +541,9 @@ class TradingService:
             runtime["daily_rules_ready"] = daily["active"]
             strategy.update(current=daily["strategy"], base=daily["base"], daily=daily, mode="daily",
                             last_review={"message": daily["message"]})
+            with self._lock:
+                if daily["status"] != "generating" and self._market_supplement.get("generation") == self._market_generation(daily):
+                    strategy["latest_market"] = self._market_supplement.get("market")
         if ai["last_decision"] is None and ai["decisions"]:
             ai["last_decision"] = ai["decisions"][0]
         reviews = [{"id": row["id"], "trading_day": row["trading_day"], "created_at": row["created_at"], **json.loads(row["payload"])} for row in rows]
