@@ -18,7 +18,9 @@ from .common import ROOT, connect_db, iso_now, now_china, parse_time, safe_json
 from .evolution import StrategyEvolution
 from .feed import MarketFeed
 from .daily_rules import DAILY_BOUNDS, DailyRules
+from .dual_paper import DualPaper
 from .global_market import FACTORS, GlobalMarketFeed
+from .regime_trials import RegimeTrials
 from .strategy import baseline_decision, build_context
 from .trial_specs import BY_ID, adopted_spec, fixed_strategy
 from .trials import Trials
@@ -45,6 +47,9 @@ class TradingService:
         self.daily_rules = DailyRules(self.db_path, self.config["daily_rules"]) if self.daily_enabled else None
         self.trials = (Trials(self.root / "data", self.config)
                        if self.daily_enabled and self.config.get("trials", {}).get("enabled") else None)
+        self.regimes = (RegimeTrials(self.root / "data", self.config)
+                        if self.config.get("regimes", {}).get("enabled") else None)
+        self._studies = tuple(s for s in (self.trials, self.regimes) if s is not None)
         row = self.db.execute("SELECT value FROM app_settings WHERE key='adopted_trial'").fetchone()
         self._adopted = None
         if row and self.trials:
@@ -55,6 +60,9 @@ class TradingService:
         row = self.db.execute("SELECT value FROM app_settings WHERE key='running'").fetchone()
         running = bool(json.loads(row[0])) if row else bool(self.config.get("automatic_trading_enabled", False))
         self.runtime = {"running": running, "started_at": iso_now(), "last_error": None, "model_busy": False}
+        self.dual = (DualPaper(self.broker, self.root / "data", self.config, running)
+                     if isinstance(self.broker, PaperBroker) and self.config.get("dual_paper", {}).get("enabled")
+                     else None)
         self.ai_state = {"status": "等待分析", "last_decision": None, "next_analysis_at": None}
         last_decision = self.db.execute("SELECT value FROM app_settings WHERE key='last_decision'").fetchone()
         if last_decision:
@@ -76,13 +84,29 @@ class TradingService:
         self._market_fetch: Future | None = None
         self._threads: list[threading.Thread] = []
 
+    def _watch_trial_contract(self) -> None:
+        if not isinstance(self.feed, MarketFeed):
+            return
+        # Keep the old month subscribed across reconnects for a pending roll.
+        # An empty study must not displace the contract of an open position.
+        symbol = None
+        for study in self._studies:
+            current = study.forward["symbol"]
+            if current and any(b["position"] for b in study.forward["books"].values()):
+                symbol = current
+                break
+            symbol = symbol or current
+        self.feed.trial_symbol = symbol
+        self.feed.theory_symbol = self.dual.symbol if self.dual else None
+
     def start(self) -> None:
         snapshot = self.broker.snapshot()
         position = snapshot.get("position")
-        if self.trials:
-            if isinstance(self.feed, MarketFeed):
-                self.feed.trial_symbol = self.trials.forward["symbol"]
-            self.trials.start()
+        self._watch_trial_contract()
+        if self.dual:
+            self.dual.start()
+        for study in self._studies:
+            study.start()
         self.feed.start(position.get("symbol") if position else None)
         self._thread = threading.Thread(target=self._run, name="paper-trading-risk-loop", daemon=True)
         self._thread.start()
@@ -95,8 +119,10 @@ class TradingService:
         self.feed.stop()
         if hasattr(self, "_thread"):
             self._thread.join(timeout=5)
-        if self.trials:
-            self.trials.close()
+        if self.dual:
+            self.dual.close()
+        for study in self._studies:
+            study.close()
         with self._lock:
             workers = self._threads + ([self._market_worker] if self._market_worker else [])
         for thread in workers:
@@ -150,6 +176,10 @@ class TradingService:
         while not self._stop.wait(0.5):
             try:
                 market, calendar, quote = self._market()
+                if self.dual:
+                    self.dual.submit(market, calendar)
+                    if isinstance(self.feed, MarketFeed):
+                        self.feed.theory_symbol = self.dual.symbol
                 if self.daily_enabled and time.monotonic() - self._last_daily_check >= 30:
                     self._last_daily_check = time.monotonic()
                     self.request_daily_rules()
@@ -167,10 +197,9 @@ class TradingService:
                         self.feed.watch_position(position.get("symbol") if position else None)
                         if changed:
                             self.evolution.observe(quote, market.get("bars_1m", []), market.get("bars_5m", []))
-                            if self.trials:
-                                self.trials.submit(market, quote, self.runtime["running"])
-                                if isinstance(self.feed, MarketFeed):
-                                    self.feed.trial_symbol = self.trials.forward["symbol"]
+                            for study in self._studies:
+                                study.submit(market, quote, self.runtime["running"])
+                            self._watch_trial_contract()
                 interval = self.config["model"]["analysis_interval_seconds"]
                 if self.runtime["running"] and (self.daily_enabled or not self.runtime["model_busy"]) and calendar["session_open"] and market.get("quote_is_fresh") and market.get("status") == "connected":
                     if time.monotonic() - self._last_signal_check >= interval:
@@ -552,7 +581,18 @@ class TradingService:
         self.broker.record_event("control", message, {"trial": key, "action": action})
         return {"status": "ok", "message": message}
 
-    def control(self, action: str, *, trial_id=None, token=None) -> dict:
+    def control(self, action: str, *, trial_id=None, token=None, position_id=None) -> dict:
+        if action in ("theory_start", "theory_pause", "theory_close"):
+            if not self.dual:
+                return {"status": "blocked", "message": "理论盘未启用。"}
+            if action == "theory_close":
+                market, calendar, _ = self._market()
+                return self.dual.control(action, market, calendar, position_id)
+            return self.dual.control(action)
+        if action == "regime_backtest":
+            if not self.regimes:
+                return {"status": "blocked", "message": "行情切换回测未启用。"}
+            return self.regimes.backtest()
         if action == "backtest" and self.trials:
             return self.trials.backtest()
         if action in ("adopt", "restore"):
@@ -611,6 +651,9 @@ class TradingService:
         # Historical bars are saved in full locally; only the recent section is needed by the UI.
         market["bars_1m"] = market.get("bars_1m", [])[-240:]
         market["bars_5m"] = market.get("bars_5m", [])[-180:]
+        market.pop("active_bars_1m", None)
+        main_name = ("V2 主盘 · 每日调参" if self.daily_enabled and not self._adopted else
+                     (strategy.get("current") or {}).get("name") or "主盘")
         return safe_json({
             "server_time": iso_now(), "market": market, "calendar": calendar,
             "runtime": runtime, "account": snapshot.get("account", {}), "position": snapshot.get("position"),
@@ -618,6 +661,8 @@ class TradingService:
             "equity_curve": history.get("equity_curve", history.get("equity", [])),
             "ai": ai, "strategy": strategy, "reviews": reviews,
             "trials": self.trials.state(self._adopted) if self.trials else None,
+            "regimes": self.regimes.state() if self.regimes else None,
+            "dual": self.dual.state(main_name) if self.dual else None,
             "risk_limits": self.config["account"], "cost_assumptions": self.config["simulation_policy"],
             "events": self.broker.events(limit=80),
         })

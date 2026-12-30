@@ -19,6 +19,8 @@ def main() -> int:
     config = service.config
     if args.no_auto_start:
         service.control("pause")
+        if service.dual:
+            service.control("theory_pause")
     port = args.port or config.get("app", {}).get("port", 8765)
     try:
         server = make_server(service, "127.0.0.1", port)
@@ -29,7 +31,7 @@ def main() -> int:
     service.start()
     url = f"http://127.0.0.1:{server.server_port}/"
     print(f"IF 本地模拟交易台已启动：{url}", flush=True)
-    print("账本保存在 data/futures.sqlite3；按 Ctrl+C 结束，持仓将在下次启动时恢复。", flush=True)
+    print("模拟账本保存在 data 目录。按 Ctrl+C 结束，持仓将在下次启动时恢复。", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

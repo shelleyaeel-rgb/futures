@@ -76,7 +76,7 @@ def _amount(stats: dict, key: str = "net") -> str:
     return f"{stats[key]:,.2f} 元{note}"
 
 
-def evaluate(stages: dict, baseline: dict, neighbors: list[dict]) -> list[dict]:
+def evaluate(stages: dict, baseline: dict, neighbors: list[dict], *, test_name="独立检验") -> list[dict]:
     """Report every gate. Missing evidence never acts as a zero-valued control."""
     checks = []
 
@@ -95,7 +95,7 @@ def evaluate(stages: dict, baseline: dict, neighbors: list[dict]) -> list[dict]:
     add("并行模拟样本", f"已观察 {forward_days} 个交易日，平仓 {forward_n} 笔，"
         f"至少 {FORWARD_DAYS} 个交易日且 {FORWARD_TRADES} 笔", enough_forward)
 
-    names = {"train": "研究段", "validation": "选参段", "test": "独立检验",
+    names = {"train": "研究段", "validation": "选参段", "test": test_name,
              "history": "历史合计", "forward": "并行模拟"}
     active = [prefix + names[key] for prefix, group in (("候选", stages), ("原版", baseline))
               for key in names if (group.get(key) or {}).get("open")]

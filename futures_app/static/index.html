@@ -16,8 +16,10 @@
     <div class="workspace-label">工作台</div>
     <nav aria-label="主要导航">
       <a class="nav-link active" href="#overview"><span class="nav-icon" aria-hidden="true">▦</span>交易总览</a>
+      <a class="nav-link" href="#dual" id="dual-link" title="双盘对比" hidden><span class="nav-icon" aria-hidden="true">⇆</span>双盘对比</a>
       <a class="nav-link" href="#portfolio"><span class="nav-icon" aria-hidden="true">▤</span>持仓与成交</a>
       <a class="nav-link" href="#trials" id="trials-link" title="策略验证" hidden><span class="nav-icon" aria-hidden="true">≋</span>策略验证</a>
+      <a class="nav-link" href="#regimes" id="regimes-link" title="分行情策略" hidden><span class="nav-icon" aria-hidden="true">⇄</span>分行情策略</a>
       <a class="nav-link" href="#strategy"><span class="nav-icon" aria-hidden="true">⌘</span><span id="strategy-nav-label">今日规则</span></a>
       <a class="nav-link" href="#reviews"><span class="nav-icon" aria-hidden="true">◷</span>交易复盘</a>
       <a class="nav-link" href="#assumptions"><span class="nav-icon" aria-hidden="true">⚑</span>风控与成本</a>
@@ -36,12 +38,71 @@
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
       <div id="runtime-strip" class="runtime-strip"><div><span id="runtime-dot" class="status-dot"></span><strong id="runtime-label">等待账户状态</strong><span id="runtime-description">正在读取本地模拟账户与实时行情</span></div><span id="session-label" class="session-label">交易时段待确认</span></div>
       <a id="trial-alert" href="#trials" hidden><strong id="trial-alert-text"></strong><span>查看策略验证 →</span></a>
+      <a id="regime-alert" href="#regimes" hidden><strong id="regime-alert-text"></strong><span>查看分行情策略 →</span></a>
 
       <section class="metric-grid" aria-label="账户关键数据">
-        <article class="metric-card"><div class="metric-label">账户净值 <span>CNY</span></div><div id="metric-equity" class="metric-value">—</div><div class="metric-foot">初始资金 <span id="metric-initial">—</span><canvas id="equity-sparkline" aria-label="账户净值变化"></canvas></div></article>
+        <article class="metric-card"><div class="metric-label"><span id="metric-title">账户净值</span> <span>CNY</span></div><div id="metric-equity" class="metric-value">—</div><div class="metric-foot">初始资金 <span id="metric-initial">—</span><canvas id="equity-sparkline" aria-label="账户净值变化"></canvas></div></article>
         <article class="metric-card"><div class="metric-label">当日盈亏 <span>含浮动盈亏</span></div><div id="metric-daily" class="metric-value">—</div><div class="metric-foot">当日停止开仓线 <span id="metric-daily-limit">—</span></div></article>
         <article class="metric-card"><div class="metric-label">占用保证金 <span>假设口径</span></div><div id="metric-margin" class="metric-value">—</div><div class="metric-foot">持仓浮动盈亏 <span id="metric-unrealized">—</span></div></article>
         <article class="metric-card"><div class="metric-label">可用资金 <span>CNY</span></div><div id="metric-available" class="metric-value">—</div><div class="metric-foot">累计手续费与佣金 <span id="metric-fees">—</span></div></article>
+      </section>
+
+      <section id="dual" class="panel dual-panel" aria-labelledby="dual-title" hidden>
+        <div class="panel-heading">
+          <div><div class="section-kicker">PAPER ACCOUNTS</div><h2 id="dual-title">双盘对比</h2></div>
+          <div class="dual-baseline"><strong id="dual-gap"></strong><span id="dual-start"></span></div>
+        </div>
+        <p id="dual-message" class="trial-note" role="status" hidden></p>
+        <div class="dual-cards">
+          <article aria-labelledby="dual-main-name">
+            <div class="dual-heading">
+              <h3 id="dual-main-name"></h3><span class="badge" id="dual-main-status"></span>
+            </div>
+            <div id="dual-main-data"></div>
+            <div class="dual-actions"><a class="button button-secondary button-small" href="#portfolio">主盘持仓与历史记录 ↓</a></div>
+          </article>
+          <article aria-labelledby="dual-theory-name">
+            <div class="dual-heading">
+              <h3 id="dual-theory-name"></h3><span class="badge" id="dual-theory-status"></span>
+            </div>
+            <div id="dual-theory-data"></div>
+            <div class="dual-actions">
+              <button id="theory-start" class="button button-primary button-small" data-action="theory_start" disabled>启动理论盘</button>
+              <button id="theory-pause" class="button button-secondary button-small" data-action="theory_pause" disabled>暂停理论盘开仓</button>
+              <button id="theory-close" class="button button-danger button-small" disabled>理论盘平仓</button>
+            </div>
+            <div id="theory-confirm" class="inline-confirm" hidden>
+              <div><strong id="theory-prompt"></strong><span>按可成交盘口计入费用和滑点。主盘不受影响。</span></div>
+              <div>
+                <button id="theory-cancel" class="button button-secondary button-small">取消</button>
+                <button id="theory-accept" class="button button-danger-solid button-small" aria-describedby="theory-prompt" disabled>确认理论盘平仓</button>
+              </div>
+            </div>
+            <p id="theory-result" role="status" hidden></p>
+          </article>
+        </div>
+        <div id="dual-plot" hidden>
+          <div class="dual-legend"><strong>同期净盈亏（元，含浮盈亏）</strong><span>主盘</span><span>理论盘</span></div>
+          <canvas id="dual-chart" aria-label="主盘与理论盘启用对比以来的累计净盈亏走势"></canvas>
+        </div>
+        <p id="dual-empty" class="trial-note" hidden></p>
+        <details id="dual-history" hidden>
+          <summary>同期成交与委托 <span>各显示最新 50 条</span></summary>
+          <div class="trial-toolbar">
+            <div class="segmented" role="group" aria-label="选择模拟盘">
+              <button data-book="main" class="selected" aria-pressed="true">主盘</button>
+              <button data-book="theory" aria-pressed="false">理论盘</button>
+            </div>
+            <div class="segmented" role="group" aria-label="选择记录类型">
+              <button data-record="fills" class="selected" aria-pressed="true">成交</button>
+              <button data-record="orders" aria-pressed="false">委托</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table id="dual-table"><thead id="dual-columns"></thead><tbody id="dual-rows"></tbody></table>
+          </div>
+        </details>
+        <div class="panel-footnote">两盘独立启停。主盘开关也控制策略验证和分行情研究的并行模拟。同期盈亏按权益变化计算，已扣手续费与佣金。最大回撤按每 30 秒和成交时的权益采样，计入当前权益。</div>
       </section>
 
       <div class="market-layout">
@@ -132,6 +193,79 @@
           </div>
         </div>
         <div class="panel-footnote" id="trials-note"></div>
+      </section>
+
+      <section id="regimes" class="panel trial-panel" aria-labelledby="regimes-title" hidden>
+        <div class="panel-heading">
+          <div><div class="section-kicker">MARKET REGIMES</div><h2 id="regimes-title">分行情策略 <span class="badge badge-blue">独立研究</span></h2></div>
+          <div class="panel-actions">
+            <span id="regimes-status" class="badge badge-neutral"></span>
+            <button id="regime-backtest" class="button button-secondary" data-action="regime_backtest" disabled>重新回测</button>
+          </div>
+        </div>
+        <p id="regimes-scope" class="trial-note" hidden>本组单独比较各套规则，随主盘启停。理论盘的实际模拟成交和盈亏见<a href="#dual">双盘对比 ↑</a>。</p>
+        <div class="regime-guide">
+          <div><h3>海龟 · 跟随突破</h3><p>强趋势中，价格突破前期高点或低点时顺势开仓。日线规则单独对照。</p></div>
+          <div><h3>埃尔德 · 顺势等回调</h3><p>用较长周期定方向，等短周期回调后重新顺着趋势走时入场。</p></div>
+          <div><h3>范·撒普 · 衡量风险</h3><p>用每笔计划风险 R 比较净收益。区间回归是本次自定的震荡行情规则。</p></div>
+        </div>
+        <div class="regime-map">
+          <h3>组合如何选规则 <span id="regimes-current" class="badge badge-neutral"></span></h3>
+          <p>三套日内策略单独回测时不按行情筛选。组合用最近 16 个 15 分钟区间的净移动距离占总移动距离的比例，判断价格是否持续朝同一方向走。开仓后沿用入场时的规则。</p>
+          <dl>
+            <div><dt>强趋势 ≥ 55%</dt><dd>顺势突破</dd></div>
+            <div><dt>趋势 ≥ 30% 且低于 55%</dt><dd>顺势回调</dd></div>
+            <div><dt>震荡 ≤ 20%</dt><dd>区间回归</dd></div>
+            <div><dt>过渡或剧烈波动</dt><dd>不开新仓</dd></div>
+          </dl>
+          <p>5 分钟真实波幅超过此前 20 根均值的 2.5 倍时，组合暂停入场。日内改版和组合从 14:55 起尝试平仓。</p>
+          <p id="regimes-risk"></p>
+        </div>
+        <p id="regimes-message" class="trial-note" role="status" hidden></p>
+        <div id="regimes-report" hidden>
+          <div class="trial-toolbar">
+            <div class="segmented" role="group" aria-label="分行情策略的比较阶段">
+              <button data-regime-stage="test" class="selected" aria-pressed="true">末段复核</button>
+              <button data-regime-stage="forward" aria-pressed="false">并行模拟</button>
+              <button data-regime-stage="history" aria-pressed="false">历史合计</button>
+              <button data-regime-stage="train" aria-pressed="false">研究段</button>
+              <button data-regime-stage="validation" aria-pressed="false">选参段</button>
+            </div>
+            <span id="regimes-period"></span>
+          </div>
+          <div class="trial-summary"><strong id="regimes-outcome"></strong><span id="regimes-comparison"></span></div>
+          <p class="trial-note">1R 为每笔开仓时含费用和滑点的计划风险。先用每笔净盈亏除以该笔风险，再求平均。例如 +0.20R 表示单笔净收益平均为计划风险的 20%。</p>
+          <div class="table-scroll">
+            <table aria-label="分行情策略扣费后净收益与风险，金额单位为元">
+              <thead>
+                <tr>
+                  <th scope="col">选择策略</th>
+                  <th scope="col" class="number">平仓净盈亏（元）</th>
+                  <th scope="col" class="number">平均 R</th>
+                  <th scope="col" class="number">平仓笔数</th>
+                  <th scope="col" class="number">平均每笔</th>
+                  <th scope="col" class="number">盈利因子</th>
+                  <th scope="col" class="number">最大回撤</th>
+                  <th scope="col">研究结论</th>
+                </tr>
+              </thead>
+              <tbody id="regimes-body"></tbody>
+            </table>
+          </div>
+          <div id="regimes-detail" class="trial-detail">
+            <h3 id="regimes-name"></h3>
+            <p id="regimes-rule"></p>
+            <p id="regimes-signals"></p>
+            <dl id="regimes-metrics"></dl>
+            <div id="regimes-groups"></div>
+            <p id="regimes-neighbors" hidden></p>
+            <details id="regimes-checks" hidden>
+              <summary id="regimes-caption"></summary>
+              <ul id="regimes-gates"></ul>
+            </details>
+          </div>
+        </div>
+        <div class="panel-footnote" id="regimes-note"></div>
       </section>
 
       <div class="lower-grid"><section id="strategy" class="panel strategy-panel" aria-labelledby="strategy-title"><div class="panel-heading"><div><div id="strategy-kicker" class="section-kicker">DAILY RULES</div><h2 id="strategy-title">今日规则与市场依据</h2></div><span id="strategy-version" class="badge badge-blue">等待策略</span></div><div class="strategy-summary"><h3 id="strategy-name">等待策略信息</h3><p id="strategy-description">以 v2 为基础生成当日参数，已有持仓沿用开仓版本。</p></div><div id="evolution-steps" class="evolution-steps" hidden><span><i>1</i>复盘提案</span><b>›</b><span><i>2</i>独立验证</span><b>›</b><span><i>3</i>影子模拟</span><b>›</b><span><i>4</i>启用 / 回退</span></div><div id="strategy-candidates" class="candidate-list"><p class="empty-description">暂无候选策略，等待数据积累。</p></div><div id="strategy-state" class="panel-footnote">仓位、亏损上限与成本假设独立于策略优化。</div></section>

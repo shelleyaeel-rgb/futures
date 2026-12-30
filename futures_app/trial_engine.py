@@ -175,6 +175,11 @@ def _fee(price, rate, commission):
 @lru_cache(maxsize=32768)
 def _plan(price, direction, atr, spread, rules):
     stop, target = protection_prices(price, _TICK, direction, atr, _PARAMS)
+    return _costed_plan(price, direction, stop, target, spread, rules)
+
+
+def _costed_plan(price, direction, stop, target, spread, rules, *, study=None):
+    """Value the actual rounded levels, using the more expensive closing side."""
     allowance = spread + rules.slip
     stop_fill = round(stop - direction * allowance, 8)
     target_fill = round(target - direction * allowance, 8)
@@ -185,7 +190,15 @@ def _plan(price, direction, atr, spread, rules):
     risk = round(abs(price - stop_fill) * _MULT + fee + _fee(stop_fill, exit_rate, rules.commission), 2)
     reward = round((target_fill - price) * direction * _MULT - fee
                    - _fee(target_fill, exit_rate, rules.commission), 2)
-    if risk > rules.trade_limit or reward < risk * _EXEC["minimum_net_reward_risk"] - 1e-8:
+    limit = rules.trade_limit
+    if study is not None:
+        limit = min(limit, (rules.balance + study["realized_net"]) * 0.005)
+        study["min_risk"] = min(study.get("min_risk") or risk, risk)
+        if risk > limit:
+            study["risk_rejected"] += 1
+        elif reward < risk * _EXEC["minimum_net_reward_risk"] - 1e-8:
+            study["ratio_rejected"] += 1
+    if risk > limit or reward < risk * _EXEC["minimum_net_reward_risk"] - 1e-8:
         return None
     return stop, target, fee, risk
 
@@ -216,7 +229,7 @@ def _begin_day(book, tick):
         book["blocked"] = False
 
 
-def _enter(book, tick, direction, atr, variant, rules):
+def _enter(book, tick, direction, atr, variant, rules, *, entry=None):
     kind, value = variant["kind"], variant.get("value", 0)
     if book["blocked"] or (kind in ("cutoff", "flat") and tick.minute >= value):
         return
@@ -235,11 +248,21 @@ def _enter(book, tick, direction, atr, variant, rules):
     price = _fill(tick, direction == 1, rules)
     if price is None:
         return
-    plan = _plan(price, direction, atr, round(tick.ask - tick.bid, 8), rules)
+    spread = round(tick.ask - tick.bid, 8)
+    if entry is None:
+        plan = _plan(price, direction, atr, spread, rules)
+    else:
+        # Round the stop away from entry and the target towards entry, never
+        # inflating expected return or shrinking the risk to fit the limit.
+        round_tick = floor if direction > 0 else ceil
+        stop = round_tick((price - direction * entry.distance) * 5 + direction * 1e-8) / 5
+        raw = entry.target if entry.target is not None else price + direction * entry.distance * entry.reward
+        target = round_tick(raw * 5 + direction * 1e-8) / 5
+        plan = _costed_plan(price, direction, stop, target, spread, rules, study=book)
     if plan is None:
         return
     stop, target, fee, risk = plan
-    if direction * (tick.last - stop) <= 0:
+    if direction * (tick.last - stop) <= 0 or (entry is not None and direction * (target - tick.last) <= 0):
         return
     net_after = round(book["realized_net"] - fee + (tick.last - price) * direction * _MULT, 2)
     if (rules.balance + net_after < tick.last * _MULT * rules.margin
@@ -273,6 +296,7 @@ def _exit(book, tick, rules, reason, *, pending=True):
         "symbol": pos["symbol"],
         "entry_price": pos["entry_price"], "price": price, "planned_risk": pos["planned_risk"],
         "net": net, "gross": gross, "fees": fees, "reason": reason,
+        **{key: pos[key] for key in ("regime", "rule", "initial_stop", "target") if key in pos},
     })
     book["realized_net"] = round(book["realized_net"] + net, 2)
     book["position"] = None
@@ -294,12 +318,12 @@ def _trail(pos, last, variant):
         pos["stop_loss"] = candidate
 
 
-def _step(book, tick, variant, rules, signal, atr, allow_entry):
+def _step(book, tick, variant, rules, signal, atr, allow_entry, *, entry=None):
     _begin_day(book, tick)
     pos = book["position"]
     if not pos:
         if allow_entry and signal:
-            _enter(book, tick, signal, atr, variant, rules)
+            _enter(book, tick, signal, atr, variant, rules, entry=entry)
         return
     _mark(book, tick.last, rules)
     d = pos["direction"]
@@ -324,6 +348,23 @@ def _step(book, tick, variant, rules, signal, atr, allow_entry):
         _trail(pos, tick.last, variant)
 
 
+def _finish_bar(book, frame, variant, rules):
+    pos = book["position"]
+    if not pos:
+        return
+    tick = frame.tick
+    long = pos["direction"] == 1
+    stop, target = pos["stop_loss"], pos["take_profit"]
+    stopped = frame.low <= stop if long else frame.high >= stop
+    targeted = frame.high >= target if long else frame.low <= target
+    if stopped or targeted:
+        exit_tick = _history_tick(tick.at + 59.999, tick.day, tick.minute, stop if stopped else target)
+        _exit(book, exit_tick, rules, "stop_loss" if stopped else "take_profit")
+    else:
+        _mark(book, frame.close, rules)
+        _trail(pos, frame.close, variant)
+
+
 def run_history(prepared_slice, variant: dict, config: dict, *, book=None) -> dict:
     """Start flat. Apply the opening tick first, then the bar range and close.
 
@@ -341,19 +382,7 @@ def run_history(prepared_slice, variant: dict, config: dict, *, book=None) -> di
     for frame in prepared_slice:
         tick = frame.tick
         _step(book, tick, variant, rules, frame.signal, frame.atr, True)
-        pos = book["position"]
-        if not pos:
-            continue
-        long = pos["direction"] == 1
-        stop, target = pos["stop_loss"], pos["take_profit"]
-        stopped = frame.low <= stop if long else frame.high >= stop
-        targeted = frame.high >= target if long else frame.low <= target
-        if stopped or targeted:
-            exit_tick = _history_tick(tick.at + 59.999, tick.day, tick.minute, stop if stopped else target)
-            _exit(book, exit_tick, rules, "stop_loss" if stopped else "take_profit")
-        else:
-            _mark(book, frame.close, rules)
-            _trail(pos, frame.close, variant)
+        _finish_bar(book, frame, variant, rules)
     if book["position"]:
         end = _history_tick(tick.at + 60, tick.day, tick.minute, frame.close)
         _exit(book, end, rules, "end")

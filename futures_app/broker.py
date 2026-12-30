@@ -27,6 +27,11 @@ TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
 IF_RE = re.compile(r"CFFEX\.IF\d{2}(?:0[1-9]|1[0-2])\Z")
+THEORY_VERSION = "theory-switch-v1"
+_THEORY_FLAT = {"kind": "flat", "value": 14 * 60 + 55, "name": "理论盘"}
+_THEORY_POLICY = {"loss_cooldown_minutes": 10, "minimum_net_reward_risk": 1.2}
+_THEORY_EXITS = {"reverse": "入场规则出现反向退出信号，按持仓合约平仓。",
+                 "roll": "主力合约已切换，按原持仓合约平仓。"}
 
 
 def _d(value: Any, default: Decimal | None = None) -> Decimal | None:
@@ -83,10 +88,43 @@ def _public(value: Any) -> Any:
     return value
 
 
+def _theory_prices(plan, price, tick, buy):
+    """Bind the switch rule to its entry regime and the actual simulated fill."""
+    if not isinstance(plan, dict) or set(plan) != {"rule", "regime", "distance", "reward", "target"}:
+        raise ValueError("Incomplete theory plan")
+    rule, regime = plan["rule"], plan["regime"]
+    distance, reward, target = plan["distance"], plan["reward"], plan["target"]
+    if not all(finite_number(n) and n > 0 for n in (distance, reward)):
+        raise ValueError("Invalid theory distances")
+    if rule == "range" and regime == "range":
+        if not finite_number(target) or target <= 0:
+            raise ValueError("Missing fixed middle band")
+    elif rule == "breakout" and regime == ("strong_up" if buy else "strong_down"):
+        if reward != 3 or target is not None:
+            raise ValueError("Invalid breakout target")
+    elif rule == "elder" and regime == ("up" if buy else "down"):
+        if reward != 2.5 or target is not None:
+            raise ValueError("Invalid pullback target")
+    else:
+        raise ValueError("Rule, regime or side mismatch")
+    direction = 1 if buy else -1
+    rounding = ROUND_FLOOR if buy else ROUND_CEILING
+
+    def level(raw):
+        # Match the replay's tolerance for float ATR noise at a tick boundary.
+        # Round stops away from entry and targets towards entry.
+        ticks = raw / tick + direction * Decimal("1e-8")
+        return (ticks.to_integral_value(rounding=rounding) * tick).quantize(tick)
+
+    delta = direction * _d(distance)
+    return level(price - delta), level(_d(target) if target is not None else price + delta * _d(reward))
+
+
 class PaperBroker:
     """Thread-safe persistent paper account. Tests may replace ``_clock``."""
 
-    def __init__(self, db_path: Path, config: dict):
+    def __init__(self, db_path: Path, config: dict, *, theory: bool = False):
+        self.theory = theory
         self.config = copy.deepcopy(config)
         account = config.get("account", {})
         self.initial_balance = _d(account.get("initial_balance_cny", 1_000_000))
@@ -133,8 +171,10 @@ class PaperBroker:
             CREATE TABLE IF NOT EXISTS paper_days(day TEXT PRIMARY KEY, payload TEXT NOT NULL);
         """)
         with self._transaction():
-            if self._state("account") is None:
+            existing = self._state("account")
+            if existing is None:
                 self._set_state("account", {
+                    **({"theory": True} if self.theory else {}),
                     "initial_balance": self.initial_balance, "cash": self.initial_balance,
                     "total_fees": ZERO, "exchange_fees": ZERO, "broker_commissions": ZERO,
                     "closed_trade_gross_pnl": ZERO, "closed_trade_net_pnl": ZERO,
@@ -145,6 +185,10 @@ class PaperBroker:
                 })
                 self._event("account_created", "本地模拟账户已建立，保证金占用不作为费用扣除。",
                             {"initial_balance": self.initial_balance})
+        # Existing ledgers without a mode marker belong to the original account.
+        if existing is not None and existing.get("theory", False) != self.theory:
+            self.close()
+            raise ValueError("理论盘和原模拟盘必须使用不同的账本。")
 
     def _now(self) -> datetime:
         value = _dt(self._clock())
@@ -317,6 +361,12 @@ class PaperBroker:
     def _position_costs(position):
         return position["cost_assumptions"]
 
+    def _entry_risk_limit(self, equity):
+        if not self.theory:
+            return self.trade_risk_limit
+        equity_limit = (max(equity, ZERO) * Decimal("0.005")).quantize(CENT, rounding=ROUND_FLOOR)
+        return min(self.trade_risk_limit, equity_limit)
+
     def _account_view(self, account, position):
         cash = _d(account["cash"])
         initial = _d(account["initial_balance"])
@@ -340,7 +390,7 @@ class PaperBroker:
             "daily_pnl": equity - _d(account["daily_start_equity"]),
             "daily_start_equity": _d(account["daily_start_equity"]),
             "daily_loss_limit": self.daily_loss_limit,
-            "planned_risk_per_trade": self.trade_risk_limit,
+            "planned_risk_per_trade": self._entry_risk_limit(equity),
             "entry_blocked": bool(account["entry_blocked"]),
             "entry_block_reason": account.get("entry_block_reason"),
             "trading_day": account.get("trading_day"),
@@ -484,7 +534,8 @@ class PaperBroker:
 
     def _order(self, decision, q, status, reason, origin, code=None, fill_price=None):
         safe_decision = {key: decision.get(key) for key in (
-            "action", "stop_loss", "take_profit", "reason", "strategy_version", "limit_price", "rule_plan") if key in decision}
+            "action", "stop_loss", "take_profit", "reason", "strategy_version", "limit_price", "rule_plan",
+            "theory_plan", "exit_code") if key in decision}
         key_data = {"symbol": q.get("symbol"), "quote_time": q.get("datetime"), "status": status,
                     "action": decision.get("action"), "origin": origin, "code": code or reason,
                     "stop_loss": decision.get("stop_loss"), "take_profit": decision.get("take_profit")}
@@ -515,12 +566,18 @@ class PaperBroker:
             return position, self._blocked(decision, q, expiry_error, account, position, origin)
         if q["symbol"] != position["symbol"]:
             return position, self._blocked(decision, q, "报价不是当前持仓合约；主力换月不会隐式移仓。", account, position, origin)
-        if self._tick_used(q):
-            return position, self._blocked(decision, q, "这一合约的同一行情时点已成交，等待下一条行情，避免重复交易。", account, position, origin)
         costs = self._position_costs(position)
         buy = position["side"] == "short"
-        price, error = self._fill_price(q, buy, costs, decision.get("limit_price"))
+        if self._tick_used(q):
+            error = "这一合约的同一行情时点已成交，等待下一条行情，避免重复交易。"
+        else:
+            price, error = self._fill_price(q, buy, costs, decision.get("limit_price"))
         if error:
+            if self.theory and origin == "theory_exit" and not position.get("pending_exit"):
+                position["pending_exit"] = decision["exit_code"]
+                self._save(account, position)
+                self._event("theory_exit_pending", "理论盘退出信号已触发，等待原合约可成交盘口。",
+                            {"symbol": position["symbol"], "exit_code": decision["exit_code"]})
             return position, self._blocked(decision, q, error, account, position, origin)
         multiplier = _d(position["volume_multiple"])
         direction = -1 if buy else 1
@@ -545,6 +602,10 @@ class PaperBroker:
                  "reason": reason, "origin": origin, "order_id": order_id,
                  "opened_at": position["opened_at"], "assumption_version": costs["assumption_version"],
                  "cost_assumptions": costs}
+        if self.theory:
+            trade.update(rule=position["rule"], regime=position["regime"],
+                         exit_code=decision.get("exit_code") or position.get("pending_exit") or "manual",
+                         planned_risk=_d(position["planned_risk"]))
         cursor = self._db.execute("INSERT INTO paper_trades(symbol,quote_time,payload) VALUES(?,?,?)",
                                   (q["symbol"], q["datetime"], _dump(trade)))
         trade["id"] = cursor.lastrowid
@@ -561,7 +622,9 @@ class PaperBroker:
         The deadline belongs to the entry day. A restart the next morning
         cannot move it forward, and a delayed pre-deadline tick cannot fill it.
         """
-        spec = adopted_spec(position.get("strategy_version")) if position else None
+        if not position:
+            return False
+        spec = _THEORY_FLAT if self.theory else adopted_spec(position.get("strategy_version"))
         if not spec or spec["kind"] != "flat":
             return False
         hour, minute = divmod(spec["value"], 60)
@@ -588,6 +651,8 @@ class PaperBroker:
             self._event("quote_rejected", error, {"symbol": q.get("symbol"), "quote_time": q.get("datetime")},
                         "quote:" + hashlib.sha256(_dump({"q": q, "error": error}).encode()).hexdigest())
             return account, position, q, None, error
+        if self.theory and position and q["symbol"] != position["symbol"]:
+            return account, position, q, None, "报价不是理论盘持仓合约，等待原合约行情。"
         if account.get("trading_day") and q["trading_day"] < account["trading_day"]:
             return account, position, q, None, "行情交易日早于账本交易日，拒绝回退账本。"
         previous = self._db.execute("SELECT payload FROM paper_quotes WHERE symbol=?", (q["symbol"],)).fetchone()
@@ -623,9 +688,13 @@ class PaperBroker:
                             "flat": "已到收盘前平仓时间，按持仓合约的首个可成交盘口平仓。",
                             "margin_shortfall": "保证金余量不足，程序尝试按首个可成交盘口平仓。",
                             "contract_expiry": "合约临近到期，程序按持仓实际合约的首个可成交盘口平仓。"}
-                reason = messages.get(trigger, "程序保护性平仓。")
+                retry = self.theory and trigger in _THEORY_EXITS
+                reason = _THEORY_EXITS[trigger] if retry else messages.get(trigger, "程序保护性平仓。")
                 decision = {"action": "close", "reason": reason, "strategy_version": position["strategy_version"]}
-                position, risk_action = self._fill_close(account, position, q, decision, "program_risk")
+                if retry:
+                    decision["exit_code"] = trigger
+                position, risk_action = self._fill_close(account, position, q, decision,
+                                                          "theory_exit" if retry else "program_risk")
             if position and not position.get("pending_exit"):
                 self._trail(position, q)
         self._curve(account, position)
@@ -722,11 +791,25 @@ class PaperBroker:
                 decision = {"action": "invalid"}
             if error:
                 return self._blocked(decision, q, error, account, position)
-            if risk_action and risk_action.get("executed"):
+            if risk_action and (self.theory or risk_action.get("executed")):
                 return risk_action
             action = decision.get("action", "hold")
             if action not in {"hold", "open_long", "open_short", "close"}:
                 return self._blocked(decision, q, "不支持的交易动作。", account, position)
+            version = decision.get("strategy_version")
+            theory_exit = decision.get("origin") == "theory_exit"
+            if self.theory:
+                if version != THEORY_VERSION or decision.get("rule_plan") is not None:
+                    return self._blocked(decision, q, "理论盘仅接受固定的行情切换规则。", account, position)
+                if theory_exit and (action != "close" or decision.get("exit_code") not in ("reverse", "roll")
+                                    or decision.get("limit_price") is not None):
+                    return self._blocked(decision, q, "理论盘退出指令无效。", account, position)
+                if not theory_exit and "exit_code" in decision:
+                    return self._blocked(decision, q, "理论盘退出来源无效。", account, position)
+                if action == "hold" and any(decision.get(key) is not None for key in ("stop_loss", "take_profit")):
+                    return self._blocked(decision, q, "理论盘持仓保护价由入场规则和程序风控管理。", account, position)
+            elif version == THEORY_VERSION or "theory_plan" in decision or theory_exit:
+                return self._blocked(decision, q, "理论盘指令不能用于原模拟盘。", account, position)
             if action == "hold":
                 return self._protection(decision, q, account, position)
             if action == "close":
@@ -734,6 +817,8 @@ class PaperBroker:
                     return self._result("held", "当前空仓，无需重复平仓。", account, None)
                 if decision.get("strategy_version") and decision["strategy_version"] != position["strategy_version"]:
                     return self._blocked(decision, q, "平仓决策必须使用当前持仓的策略版本。", account, position)
+                if theory_exit and not decision.get("reason"):
+                    decision = {**decision, "reason": _THEORY_EXITS[decision["exit_code"]]}
                 _, result = self._fill_close(account, position, q, decision, decision.get("origin", "ai"))
                 return result
             if position:
@@ -750,10 +835,9 @@ class PaperBroker:
                 return self._blocked(decision, q,
                                      f"距离合约到期不超过{self.expiry_entry_minutes}分钟，停止新开仓。",
                                      account, position)
-            version = decision.get("strategy_version")
             if not isinstance(version, str) or not version.strip():
                 return self._blocked(decision, q, "开仓必须提供可追溯的策略版本。", account, position)
-            spec = adopted_spec(version)
+            spec = _THEORY_FLAT if self.theory else adopted_spec(version)
             if spec and spec["kind"] in {"cutoff", "flat"}:
                 current = max(self._now(), _dt(q["datetime"]))
                 if current.hour * 60 + current.minute >= spec["value"]:
@@ -765,7 +849,18 @@ class PaperBroker:
             if fill_error:
                 return self._blocked(decision, q, fill_error, account, position)
             rule_plan = decision.get("rule_plan")
-            if rule_plan is not None:
+            policy = None
+            labels = {}
+            if self.theory:
+                plan = decision.get("theory_plan")
+                try:
+                    stop_price, target_price = _theory_prices(plan, price, q["price_tick"], buy)
+                except (ValueError, TypeError, InvalidOperation, OverflowError):
+                    return self._blocked(decision, q, "理论盘入场规则或保护计划校验失败。", account, position)
+                labels = {"rule": plan["rule"], "regime": plan["regime"]}
+                policy = _THEORY_POLICY
+                decision = {**decision, "stop_loss": stop_price, "take_profit": target_price}
+            elif rule_plan is not None:
                 try:
                     if not isinstance(rule_plan, dict) or set(rule_plan) != {"parameters", "execution", "atr"}:
                         raise ValueError("Invalid rule plan")
@@ -781,14 +876,14 @@ class PaperBroker:
                     return self._blocked(decision, q, "规则保护计划校验失败。", account, position)
                 decision = {**decision, "stop_loss": stop_price, "take_profit": target_price}
             win_wait = spec["value"] if spec and spec["kind"] == "cooldown" else 0
-            if rule_plan is not None or win_wait:
+            if policy is not None or win_wait:
                 last_row = self._db.execute("SELECT payload FROM paper_trades ORDER BY id DESC LIMIT 1").fetchone()
                 last_trade = json.loads(last_row[0]) if last_row else {}
                 closed_at = _dt(last_trade.get("quote_time"))
                 if last_trade.get("action") == "close" and closed_at:
                     net = _d(last_trade.get("net_pnl"), ZERO)
                     elapsed = (_dt(q["datetime"]) - closed_at).total_seconds()
-                    if rule_plan is not None and net < ZERO and elapsed < policy["loss_cooldown_minutes"] * 60:
+                    if policy is not None and net < ZERO and elapsed < policy["loss_cooldown_minutes"] * 60:
                         return self._blocked(decision, q, f"亏损后冷却{policy['loss_cooldown_minutes']}分钟，等待下一次规则检查。", account, position)
                     if win_wait and net > ZERO and elapsed < win_wait * 60:
                         return self._blocked(decision, q, f"盈利后冷却{win_wait}分钟，等待下一次规则检查。", account, position)
@@ -802,6 +897,7 @@ class PaperBroker:
             if decision.get("take_profit") is not None and (
                 target is None or target <= ZERO or target % tick != 0
                 or (buy and target <= price) or (not buy and target >= price)
+                or (self.theory and (target <= q["last_price"] if buy else target >= q["last_price"]))
             ):
                 return self._blocked(decision, q, "止盈价无效或不在开仓价的盈利方向。", account, position)
             bid, ask = q.get("bid_price1"), q.get("ask_price1")
@@ -816,10 +912,12 @@ class PaperBroker:
             closing_kind = max(("close_today", "close_previous"), key=lambda key: _d(self.costs["fee_rates"][key]))
             expected_close_fees = self._fees(stop_fill, multiplier, closing_kind, self.costs)
             risk = (abs(price - stop_fill) * multiplier + fees["total"] + expected_close_fees["total"]).quantize(CENT, rounding=ROUND_CEILING)
-            if risk > self.trade_risk_limit:
-                return self._blocked(decision, q, f"单笔计划风险含进出费用及止损滑点为{risk}元，超过{self.trade_risk_limit}元，拒绝开仓。", account, position)
+            # With one contract maximum we always enter from flat: cash = equity.
+            risk_limit = self._entry_risk_limit(_d(account["cash"]))
+            if risk > risk_limit:
+                return self._blocked(decision, q, f"单笔计划风险含进出费用及止损滑点为{risk}元，超过{risk_limit}元，拒绝开仓。", account, position)
             direction = 1 if buy else -1
-            if rule_plan is not None:
+            if policy is not None:
                 target_fill = target - direction * exit_allowance
                 target_fees = self._fees(target_fill, multiplier, closing_kind, self.costs)
                 expected_net = (target_fill - price) * direction * multiplier - fees["total"] - target_fees["total"]
@@ -834,6 +932,7 @@ class PaperBroker:
             self._charge(account, fees)
             reason = str(decision.get("reason") or "AI开仓")[:2000]
             position = {
+                **labels,
                 "symbol": q["symbol"], "side": "long" if buy else "short", "quantity": 1,
                 "entry_price": price, "settlement_basis": price, "mark_price": q["last_price"],
                 "mark_datetime": q["datetime"], "stop_loss": stop, "take_profit": target,
@@ -847,7 +946,7 @@ class PaperBroker:
             }
             origin = decision.get("origin", "ai")
             order_id = self._order(decision, q, "filled", reason, origin, fill_price=price)
-            trade = {"time": self._now().isoformat(), "quote_time": q["datetime"], "symbol": q["symbol"],
+            trade = {**labels, "time": self._now().isoformat(), "quote_time": q["datetime"], "symbol": q["symbol"],
                      "trading_day": q["trading_day"], "action": action, "side": position["side"],
                      "quantity": 1, "price": price, "gross_pnl": ZERO, "net_pnl": None,
                      "net_pnl_scope": "open_position_not_closed", "cash_delta": -fees["total"],

@@ -4,6 +4,8 @@
   const $ = (id) => document.getElementById(id);
   const model = { state: null, csrf: null, polling: false, busy: false, period: 1, hover: -1, clockOffset: 0, failures: 0, noticeTimer: null };
   const trialView = { stage: 'test', selected: null, error: '', rendered: null, confirmation: null };
+  const regimeView = { stage: 'test', selected: 'switch', error: '', rendered: null };
+  const dualView = { book: 'main', record: 'fills', closing: null, history: null };
   const actionLabels = { hold: '继续观察', wait: '继续观察', observe: '继续观察', open_long: '开仓做多', open_short: '开仓做空', close: '平仓', close_long: '平多仓', close_short: '平空仓', tighten_stop: '收紧止损', update_stop: '调整止损' };
   const statusLabels = { filled: '已成交', executed: '已执行', not_executed: '仅分析', rejected: '已拒绝', pending: '等待成交', cancelled: '已撤销', canceled: '已撤销', blocked: '已阻止', accepted: '已接受', completed: '已完成', failed: '失败', waiting: '等待验证', pending_validation: '等待验证', pending_validation_samples: '验证样本不足', historical_rejected: '留出验证未通过', contract_changed: '合约变化已停止', superseded: '已被新版替代', insufficient_data: '样本不足', shadow: '影子模拟', shadow_testing: '影子模拟', promoted: '已启用', active: '使用中', rolled_back: '已回退', passed: '验证通过', evaluated: '已评估', draft: '候选方案' };
   const riskLabels = { low: '较低', medium: '中等', moderate: '中等', high: '较高', critical: '高风险', unknown: '未知' };
@@ -122,9 +124,10 @@
       $('connection-status').className = 'connection connected';
       $('connection-status').lastElementChild.textContent = '本地服务已连接';
       render(state);
-      if (firstLoad && state.trials && location.hash === '#trials') {
-        document.querySelectorAll('.nav-link').forEach((link) => classed(link, 'active', link.id === 'trials-link'));
-        $('trials').scrollIntoView();
+      const anchor = location.hash.slice(1);
+      if (firstLoad && ['dual', 'trials', 'regimes'].includes(anchor) && state[anchor]) {
+        document.querySelectorAll('.nav-link').forEach((link) => classed(link, 'active', link.id === anchor + '-link'));
+        $(anchor).scrollIntoView();
       }
     } catch (error) {
       model.failures += 1;
@@ -145,17 +148,20 @@
 
   async function control(action, change) {
     if (model.busy) return;
-    const trialAction = action === 'backtest' || Boolean(change);
-    if (trialAction) trialView.error = '';
+    const theoryAction = action.startsWith('theory_');
+    const researchView = action === 'regime_backtest' ? regimeView : ['backtest', 'adopt', 'restore'].includes(action) ? trialView : null;
+    if (researchView) researchView.error = '';
     trialView.confirmation = null;
     model.busy = true;
     updateControls();
     if (action === 'close') $('close-confirm').hidden = true;
     const messages = { start: '正在启动自动模拟…', pause: '正在暂停新开仓…', close: '正在提交模拟平仓…', analyze: model.state?.ai?.daily_rules ? '正在请求生成今日规则…' : '正在请求AI分析…', review: '正在生成交易复盘…', check: '正在读取连接与配置状态…' };
-    notify(messages[action] || '正在处理…');
+    if (theoryAction) theoryResult('正在处理理论盘请求…');
+    else notify(messages[action] || '正在处理…');
     try {
       if (!model.csrf) await bootstrap();
-      const payload = change ? { action, id: change.id, token: change.token } : { action };
+      const payload = action === 'theory_close' ? { action, position_id: change.position_id }
+        : change ? { action, id: change.id, token: change.token } : { action };
       const requestOptions = {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': model.csrf }, body: JSON.stringify(payload),
       };
@@ -172,21 +178,24 @@
       const resultStatus = first(result.status, result.result?.status);
       const isBlocked = ['failed', 'blocked', 'rejected', 'busy'].includes(resultStatus);
       let message = plain(first(result.message, result.reason, result.result?.message, result.result?.reason)) || defaults[action];
-      if (trialAction) {
+      if (researchView) {
         message ||= isBlocked ? '操作未完成，请检查当前模拟盘状态。' : change ? '模拟盘规则已切换。' : '回测任务已提交。';
-        if (isBlocked) trialView.error = message;
+        if (isBlocked) researchView.error = message;
       }
       if (action === 'check' && typeof result.model_key_configured === 'boolean') message += result.model_key_configured ? ' 模型密钥已配置。' : ' 模型密钥尚未配置。';
-      notify(message, isBlocked ? 'error' : 'success');
+      if (theoryAction) theoryResult(message || (isBlocked ? '理论盘操作未完成' : '理论盘请求已处理'), isBlocked);
+      else notify(message, isBlocked ? 'error' : 'success');
       const state = await fetchJSON('/api/state');
       model.state = state; render(state);
     } catch (error) {
       const message = error.name === 'AbortError' ? '请求仍未返回。请查看运行记录，确认处理状态后再操作。' : error.message || '请求失败，请稍后重试。';
-      if (trialAction) {
-        trialView.error = message;
-        renderTrials(model.state?.trials);
+      if (researchView) {
+        researchView.error = message;
+        if (researchView === regimeView) renderRegimes(model.state?.regimes);
+        else renderTrials(model.state?.trials);
       }
-      notify(message, 'error', true);
+      if (theoryAction) theoryResult(message, true);
+      else notify(message, 'error', true);
     } finally { model.busy = false; updateControls(); }
   }
 
@@ -201,13 +210,19 @@
     $('analyze-button').disabled = !ready || model.busy || runtime.model_busy === true || daily?.status === 'ready' || (daily && !model.state?.calendar?.is_trading_day) || ['analyzing', 'running'].includes(model.state?.ai?.status);
     text('analyze-button', daily ? ({ ready: '今日规则已生成', generating: '生成中…', fallback: '重试生成' }[daily.status] || '生成今日规则') : '立即分析');
     $('review-button').disabled = !ready || model.busy || runtime.model_busy === true || model.state?.ai?.review_running === true;
-    const trials = model.state?.trials;
-    $('backtest-button').disabled = !ready || model.busy || !trials?.enabled || trials.busy;
-    text('backtest-button', trials?.busy ? '回测中…' : trials?.as_of ? '重新回测' : '开始回测');
+    for (const [button, group] of [['backtest-button', model.state?.trials], ['regime-backtest', model.state?.regimes]]) {
+      $(button).disabled = !ready || model.busy || !group?.enabled || group.busy;
+      text(button, group?.busy ? '回测中…' : group?.as_of ? '重新回测' : '开始回测');
+    }
     updateTrialControls();
+    updateTheoryControls(ready && !model.busy);
     $('close-button').disabled = !ready || model.busy || !model.state?.position;
-    $('confirm-close').disabled = model.busy;
-    text('start-button', running ? '自动模拟运行中' : '▶ 启动自动模拟');
+    $('confirm-close').disabled = $('close-button').disabled;
+    const dual = model.state?.dual;
+    text('start-button', dual ? (running ? '主盘运行中' : '▶ 启动主盘') : (running ? '自动模拟运行中' : '▶ 启动自动模拟'));
+    text('pause-button', dual ? 'Ⅱ 暂停主盘开仓' : 'Ⅱ 暂停开仓');
+    text('close-button', dual ? '主盘平仓' : '平仓');
+    text('confirm-close', dual ? '确认主盘平仓' : '确认模拟平仓');
   }
 
   function render(state) {
@@ -218,7 +233,7 @@
     const calendar = state.calendar || {};
     const running = Boolean(first(runtime.running, runtime.auto_trading_enabled, false));
     const open = Boolean(first(calendar.session_open, market.session?.open, market.session?.is_open, false));
-    text('runtime-label', running ? '自动模拟运行中' : '自动模拟已暂停');
+    text('runtime-label', (state.dual ? '主盘' : '自动模拟') + (running ? '运行中' : '已暂停'));
     text('runtime-description', running ? (open ? '按策略评估交易机会，独立风控持续检查持仓' : '当前休市，保留持仓并等待下一交易时段') : '暂停新开仓，已有持仓仍接受程序风控检查');
     if (account.entry_blocked) text('runtime-description', plain(first(account.entry_block_reason, account.block_reason)) || '风控限制已触发，暂停新开仓');
     else if (running && activeTrial()) text('runtime-description', '当前使用固定 v2 与「' + activeTrial().name + '」，每日调参仅供参考。');
@@ -260,10 +275,12 @@
     text('feed-badge', feedName);
     if (market.error) $('feed-badge').title = plain(market.error);
     text('quote-timestamp', quote.datetime ? '行情时间 ' + time(quote.datetime) : '尚未收到行情');
+    renderDual(state, running);
     renderAI(state.ai || {}, calendar, runtime);
     renderPosition(state.position, account);
     renderTables(state);
     renderTrials(state.trials);
+    renderRegimes(state.regimes);
     renderStrategy(state.strategy || {});
     renderReviews(state.reviews);
     renderAssumptions(state.cost_assumptions || {}, account, state.risk_limits || {});
@@ -377,7 +394,7 @@
     const contract = el('div'); const heading = el('div', 'position-contract', first(position.symbol, position.contract, position.instrument_id, '—'));
     const direction = String(first(position.direction, position.side, position.action, '')).toLowerCase();
     const long = ['long', 'buy', 'open_long', '1'].includes(direction);
-    heading.append(el('span', 'position-direction ' + (long ? 'positive' : 'negative'), long ? '多仓 ' + count(quantity) + '手' : '空仓 ' + count(quantity) + '手'));
+    heading.append(el('span', 'position-direction ' + (long ? 'positive' : 'negative'), long ? '多头 ' + count(quantity) + '手' : '空头 ' + count(quantity) + '手'));
     contract.append(heading, el('div', 'position-meta', '开仓 ' + time(first(position.opened_at, position.entry_time, position.open_time), true)));
     grid.append(contract);
     const field = (label, value, className = '') => { const item = el('div', 'position-field'); item.append(el('span', '', label), el('strong', className, value)); grid.append(item); };
@@ -442,16 +459,56 @@
 
   const trialStatuses = {
     base: ['对照', 'blue'], pending: ['待验证', 'neutral'], pass: ['通过', 'green'], fail: ['未通过', 'amber'],
+    reference: ['日线参考', 'neutral'],
   };
   const trialBadge = (status) => {
     const [label, style] = trialStatuses[status] || trialStatuses.pending;
     return el('span', 'badge badge-' + style, label);
   };
   const signedMoney = (amount) => (num(amount) > 0 ? '+' : '') + money(amount);
+  const amountCell = (n, format = signedMoney) => cell(format(n), 'number' + (n > 0 ? ' positive' : n < 0 ? ' negative' : ''));
   function profitFactor(stats) {
     const factor = num(stats.profit_factor);
     if (factor === null) return stats.wins > 0 && stats.losses === 0 ? '无亏损' : '—';
     return factor < 1.2 && factor.toFixed(4) === '1.2000' ? '<1.2000' : factor.toFixed(4);
+  }
+
+  function renderStudyStatus(prefix, study, error) {
+    const message = plain(error || study.message);
+    const stamp = study.source?.fixed === false ? '缓存预览 ' : '已回测 ';
+    text(prefix + '-status', !study.enabled ? '已关闭' : study.busy ? '回测中' : error ? '验证异常' : study.as_of ? stamp + time(study.as_of, true) : '等待行情');
+    $(prefix + '-status').className = 'badge ' + (error ? 'badge-amber' : study.busy ? 'badge-blue loading-pulse' : 'badge-neutral');
+    $(prefix + '-message').hidden = !message;
+    classed($(prefix + '-message'), 'warning', error);
+    text(prefix + '-message', message);
+    $(prefix + '-report').hidden = !array(study.rows).length;
+  }
+
+  function studyPeriod(study, stage, baseline) {
+    if (stage === 'forward') {
+      return (study.started_at ? '开始于 ' + time(study.started_at, true) : '等待实时行情') + ' · 有效交易日 ' + count(baseline?.days) +
+        ' 天 · 今天已观察 ' + count(study.today_minutes) + ' 分钟，满 216 分钟计 1 天';
+    }
+    const span = stage === 'history' ? study.source : study.source?.split?.[stage];
+    const captions = { test: '最后 20%', train: '前 60%', validation: '中间 20%', history: '含研究段和选参段' };
+    return captions[stage] + (span?.start && span?.end ? ' · ' + span.start + ' 至 ' + span.end + (span.days ? ' · ' + count(span.days) + ' 个交易日' : '') : ' · 等待回测结果');
+  }
+
+  // Only replace result cells. A poll must not move focus off the selected rule.
+  function studyRow(body, index, row, { selected, detail, key, active }) {
+    const tr = body.rows[index] || body.insertRow();
+    if (!tr.cells.length) {
+      const button = el('button', 'trial-select');
+      button.setAttribute('aria-controls', detail);
+      tr.insertCell().append(button);
+    }
+    const button = tr.cells[0].firstElementChild;
+    button.textContent = row.name + (row.id === active ? ' · 使用中' : '');
+    button.dataset[key] = row.id;
+    button.setAttribute('aria-pressed', String(row === selected));
+    classed(tr, 'active', row === selected);
+    while (tr.cells.length > 1) tr.deleteCell(-1);
+    return tr;
   }
 
   function updateTrialControls() {
@@ -503,27 +560,14 @@
     text('trial-alert-text', current
       ? '主模拟盘正在使用「' + current.name + '」' + (current.status === 'fail' ? '，最新检验未通过，可在空仓时恢复每日规则。' : '，每日调参仅供参考。')
       : passed.length + ' 个方案通过整体验收，等待你确认是否切换主模拟盘。');
-    const error = trialView.error || trials.error;
-    const message = plain(error || trials.message);
-    const stamp = trials.source?.fixed === false ? '缓存预览 ' : '已回测 ';
-    text('trials-status', !trials.enabled ? '已关闭' : trials.busy ? '回测中' : error ? '验证异常' : trials.as_of ? stamp + time(trials.as_of, true) : '等待行情');
-    $('trials-status').className = 'badge ' + (error ? 'badge-amber' : trials.busy ? 'badge-blue loading-pulse' : 'badge-neutral');
-    $('trials-message').hidden = !message;
-    classed($('trials-message'), 'warning', error);
-    text('trials-message', message);
-    $('trials-report').hidden = !rows.length;
+    renderStudyStatus('trials', trials, trialView.error || trials.error);
     const source = trials.source || {};
     const history = [source.symbol, num(source.bars) !== null && count(source.bars) + ' 根分钟线',
       num(source.days) !== null && count(source.days) + ' 个交易日'].filter(Boolean).join(' · ');
     text('trials-note', (history ? history + '。' : '') + (source.fixed === false ? '近期缓存仅供预览，不计入正式验收。' : '') +
       '各方案按相同成本与固定参数的 v2 比较，不含每日调参。历史按分钟线估算成交，各段分别从空仓开始，历史合计则从头连续回测。样本不足时，盈利仍需验证。');
     if (!selected) { trialView.rendered = key; return; }
-    const span = stage === 'history' ? source : source.split?.[stage];
-    const captions = { test: '最后 20%', train: '前 60%', validation: '中间 20%', history: '含研究段和选参段' };
-    text('trials-period', stage === 'forward'
-      ? (trials.started_at ? '开始于 ' + time(trials.started_at, true) : '等待实时行情') + ' · 有效交易日 ' + count(baseline?.days) +
-        ' 天 · 今天已观察 ' + count(trials.today_minutes) + ' 分钟，满 216 分钟计 1 天'
-      : captions[stage] + (span?.start && span?.end ? ' · ' + span.start + ' 至 ' + span.end + (span.days ? ' · ' + count(span.days) + ' 个交易日' : '') : ' · 等待回测结果'));
+    text('trials-period', studyPeriod(trials, stage, baseline));
     document.querySelectorAll('[data-stage]').forEach((button) => {
       const active = button.dataset.stage === stage;
       classed(button, 'selected', active);
@@ -547,28 +591,16 @@
     text('trials-progress', '整体验收通过 ' + passed.length + ' / ' + candidates.length);
 
     const body = $('trials-body');
-    const amount = (n) => cell(signedMoney(n), 'number' + (n > 0 ? ' positive' : n < 0 ? ' negative' : ''));
     rows.forEach((row, index) => {
       const s = row.stages?.[stage] || {};
       const value = s.trades > 0 ? num(s.net) : null;
       const delta = row.id === 'base' || baseNet === null || value === null ? null : value - baseNet;
-      const tr = body.rows[index] || body.insertRow();
-      if (!tr.cells.length) {
-        const button = el('button', 'trial-select');
-        button.setAttribute('aria-controls', 'trials-detail');
-        tr.insertCell().append(button);
-      }
-      const button = tr.cells[0].firstElementChild;
-      button.textContent = row.name + (row.id === trials.active ? ' · 使用中' : '');
-      button.dataset.trial = row.id;
-      button.setAttribute('aria-pressed', String(row === selected));
-      classed(tr, 'active', row === selected);
-      while (tr.cells.length > 1) tr.deleteCell(-1);
+      const tr = studyRow(body, index, row, { selected, detail: 'trials-detail', key: 'trial', active: trials.active });
       const verdict = cell('');
       verdict.append(trialBadge(row.status));
-      const net = amount(value);
+      const net = amountCell(value);
       if (s.open) net.append(el('span', 'table-secondary', '有未平仓'));
-      const difference = amount(delta);
+      const difference = amountCell(delta);
       if (delta !== null && maxSpread > 0) {
         const track = el('span', 'trial-delta');
         const bar = el('i');
@@ -578,7 +610,7 @@
         track.append(bar);
         difference.append(track);
       }
-      tr.append(net, difference, cell(count(s.trades), 'number'), amount(s.expectancy), cell(profitFactor(s), 'number'),
+      tr.append(net, difference, cell(count(s.trades), 'number'), amountCell(s.expectancy), cell(profitFactor(s), 'number'),
         cell(money(s.max_drawdown), 'number'), verdict);
     });
     while (body.rows.length > rows.length) body.deleteRow(-1);
@@ -586,11 +618,8 @@
     trialView.rendered = key;
   }
 
-  function renderTrialDetail(row, stage) {
-    const s = row.stages?.[stage] || {};
-    $('trials-name').replaceChildren(el('span', '', row.name), trialBadge(row.status));
-    text('trials-rule', row.description);
-    const metrics = $('trials-metrics');
+  function renderStudyMetrics(prefix, s) {
+    const metrics = $(prefix + '-metrics');
     metrics.replaceChildren();
     const metric = (label, value) => {
       const item = el('div');
@@ -599,6 +628,7 @@
     };
     metric('已平仓', count(s.trades) + ' 笔');
     metric('平均每笔净额', signedMoney(s.expectancy));
+    if (prefix === 'regimes') metric('平均 R', formatR(s.mean_r));
     metric('盈利因子', profitFactor(s));
     metric('最大回撤', money(s.max_drawdown));
     metric('胜率', num(s.win_rate) !== null && s.trades > 0 ? (s.win_rate * 100).toFixed(1) + '%' : '—');
@@ -609,17 +639,19 @@
     metric('平均每笔费用', s.trades > 0 ? money(s.fees / s.trades) : '—');
     metric('剔除最佳日后', s.trades > 0 ? signedMoney(s.without_best) : '—');
     metric('压力测试净额', s.trades > 0 ? signedMoney(s.stress_net) : '—');
-    $('trials-stress').hidden = !(s.trades > 0);
+  }
+
+  function renderStudyChecks(prefix, row) {
     const neighbors = array(row.neighbors);
-    $('trials-neighbors').hidden = !neighbors.length;
-    text('trials-neighbors', '选参段相邻参数净盈亏（元）　' + neighbors.map((n) =>
+    $(prefix + '-neighbors').hidden = !neighbors.length;
+    text(prefix + '-neighbors', '选参段相邻参数净盈亏（元）　' + neighbors.map((n) =>
       n.name + '　' + (n.trades > 0 ? signedMoney(n.net) : '—') + '（' + count(n.trades) + ' 笔）').join('　·　'));
     const checks = array(row.checks);
-    $('trials-checks').hidden = !checks.length;
+    $(prefix + '-checks').hidden = !checks.length;
     const blocker = checks.find((c) => c.status === 'fail') || checks.find((c) => c.status === 'pending');
-    text('trials-caption', '整体验收条件　' + checks.filter((c) => c.status === 'pass').length + ' / ' + checks.length +
+    text(prefix + '-caption', (prefix === 'trials' ? '整体验收条件' : '研究检验条件') + '　' + checks.filter((c) => c.status === 'pass').length + ' / ' + checks.length +
       ' 项通过' + (blocker ? '　·　' + blocker.label + '　' + blocker.detail : ''));
-    const list = $('trials-gates');
+    const list = $(prefix + '-gates');
     list.replaceChildren();
     for (const check of checks) {
       const item = el('li');
@@ -628,6 +660,292 @@
       item.append(trialBadge(check.status), copy);
       list.append(item);
     }
+  }
+
+  function renderTrialDetail(row, stage) {
+    const s = row.stages?.[stage] || {};
+    $('trials-name').replaceChildren(el('span', '', row.name), trialBadge(row.status));
+    text('trials-rule', row.description);
+    renderStudyMetrics('trials', s);
+    $('trials-stress').hidden = !(s.trades > 0);
+    renderStudyChecks('trials', row);
+  }
+
+  const regimes = { strong_up: '强势上涨', strong_down: '强势下跌', up: '上涨', down: '下跌',
+    range: '区间震荡', transition: '方向不明', shock: '剧烈波动', cold: '指标未就绪' };
+  const entryRules = { breakout: '顺势突破', elder: '顺势回调', range: '区间回归' };
+  const formatR = (r) => num(r) === null ? '—' : (r > 0 ? '+' : '') + Number(r).toFixed(3) + 'R';
+
+  function theoryResult(message, error = false) {
+    text('theory-result', message);
+    $('theory-result').hidden = !message;
+    classed($('theory-result'), 'warning', error);
+  }
+
+  function positionLabel(position) {
+    const side = { long: '多头', short: '空头' }[position.side] || '持仓';
+    return position.symbol + ' · ' + side + ' ' + count(position.quantity) + ' 手';
+  }
+
+  function updateTheoryControls(ready) {
+    const dual = model.state?.dual;
+    const position = dual?.theory?.position;
+    const disabled = !ready || !dual?.enabled || !dual.theory;
+    $('theory-start').hidden = Boolean(dual?.running);
+    $('theory-start').disabled = disabled || Boolean(dual?.running);
+    $('theory-pause').hidden = !dual?.running;
+    $('theory-pause').disabled = disabled || !dual?.running;
+    $('theory-close').disabled = disabled || !position?.opened_at;
+    if (dualView.closing && ($('theory-close').disabled || dualView.closing !== position.opened_at)) {
+      dualView.closing = null;
+      if (!model.busy) theoryResult('连接或持仓状态已变化，请重新确认理论盘持仓。', true);
+    }
+    $('theory-confirm').hidden = !dualView.closing;
+    $('theory-accept').disabled = !dualView.closing;
+    if (dualView.closing) text('theory-prompt', '确认平掉理论盘 ' + positionLabel(position) + '（' + time(position.opened_at, true) + ' 开仓）？');
+  }
+
+  const percent = (rate) => num(rate) === null ? '—' : (rate * 100).toFixed(2) + '%';
+  function renderBook(book, state, running) {
+    const { dual } = state;
+    const stats = dual[book];
+    const main = book === 'main';
+    const prefix = 'dual-' + book + '-';
+    const account = stats?.account || (main ? state.account : null);
+    const position = stats ? stats.position : main ? state.position : null;
+    const name = dual[book + '_name'] || (main ? 'V2 每日调参' : '理论盘 · 分行情组合');
+    text(prefix + 'name', main && !name.includes('主盘') ? '主盘 · ' + name : name);
+    text(prefix + 'status', running ? (account?.entry_blocked ? '风控限制' : '运行中') : stats || main ? '已暂停开仓' : '未启动');
+    $(prefix + 'status').className = 'badge ' + (!running ? 'badge-neutral' : account?.entry_blocked ? 'badge-amber' : 'badge-green');
+    const container = $(prefix + 'data');
+    container.replaceChildren();
+    if (!account) {
+      container.append(el('p', 'dual-pending', '主盘空仓后，以主盘当时的权益为起点，单独记录理论盘的成交和费用。'));
+      return;
+    }
+    const values = el('dl');
+    const field = (label, value, sign = 0) => {
+      const pair = el('div');
+      pair.append(el('dt', '', label), el('dd', sign > 0 ? 'positive' : sign < 0 ? 'negative' : '', value));
+      values.append(pair);
+    };
+    field('同期净盈亏（含浮盈亏）', signedMoney(stats?.pnl), stats?.pnl);
+    field('当前权益（元）', money(account.equity));
+    field('收益率', percent(stats?.return_rate), stats?.return_rate);
+    field('平仓净盈亏', signedMoney(stats?.closed_net), stats?.closed_net);
+    field('手续费与佣金', money(stats?.fees));
+    field('最大回撤', money(stats?.max_drawdown));
+    field('平仓笔数', count(stats?.trades));
+    field('胜率', percent(stats?.win_rate));
+    container.append(values);
+    const current = el('p', 'dual-position');
+    current.append(el('strong', '', position ? positionLabel(position) : '当前空仓'));
+    if (position) {
+      current.append('　浮动盈亏 ' + signedMoney(account.unrealized_pnl) + ' 元');
+      const plan = [regimes[position.regime], entryRules[position.rule]].filter(Boolean);
+      current.append(el('span', '', ['开仓 ' + price(position.entry_price), '止损 ' + price(position.stop_loss), '止盈 ' + price(position.take_profit), ...plan].join('　')));
+      if (position.entry_reason) current.append(el('span', '', '开仓依据　' + readableAI(position.entry_reason)));
+      if (position.pending_exit) current.append(el('strong', '', '等待原合约可成交盘口平仓'));
+    }
+    const limit = num(account.planned_risk_per_trade);
+    if (limit !== null) current.append(el('span', '', '单笔风险上限 ' + money(limit) + ' 元' + (main ? '' : '，最多为权益的 0.5%')));
+    if (!main) {
+      const regime = dual.regime ? '当前' + (regimes[dual.regime] || dual.regime) + '。' : '';
+      current.append(el('span', '', regime + '强趋势跟突破，普通趋势等回调，震荡做回归。14:55 起尝试平仓。'));
+    } else if (state.ai?.daily_rules) {
+      current.append(el('span', '', activeTrial() ? '按已选的固定方案执行，每日调参仅供参考。' : '每日生成 V2 参数，盘中逐分钟检查信号。已有持仓沿用开仓规则。'));
+    }
+    container.append(current);
+    const decision = main ? state.ai?.last_decision : dual.last_decision;
+    const stamp = dateOf(isoTime(decision));
+    const start = dateOf(dual.started_at);
+    const latest = el('p', 'dual-decision');
+    if (stamp && start && stamp >= start) {
+      latest.append(el('strong', '', time(stamp, true) + ' · ' + (actionLabels[decision.action] || statusLabels[decision.action] || decision.action || '最近判断')));
+      latest.append('　' + (readableAI(first(decision.execution?.reason, decision.reason)) || '未记录原因'));
+    } else latest.textContent = start ? '对比开始后暂无决策' : '等待开始对比';
+    if (account.entry_blocked) latest.append(el('span', '', plain(account.entry_block_reason) || '暂停新开仓'));
+    container.append(latest);
+  }
+
+  function renderDual(state, mainRunning) {
+    const { dual } = state;
+    $('dual').hidden = $('dual-link').hidden = $('regimes-scope').hidden = !dual;
+    text('metric-title', dual ? '主盘净值' : '账户净值');
+    text('portfolio-title', dual ? '主盘持仓与成交' : '持仓与成交');
+    if (!dual) return;
+    const started = Boolean(dual.started_at && dual.main && dual.theory);
+    const message = plain(dual.error) || (!started ? '等待理论盘启动' : '');
+    $('dual-message').hidden = !message;
+    classed($('dual-message'), 'warning', dual.error);
+    text('dual-message', message);
+    $('dual-start').hidden = !started;
+    text('dual-start', '共同起点 ' + time(dual.started_at, true) + ' · 各 ' + money(dual.initial_equity) + ' 元');
+    $('dual-gap').hidden = !started || num(dual.delta) === null;
+    const bothLost = dual.main?.pnl < 0 && dual.theory?.pnl < 0;
+    const gap = bothLost ? (dual.delta > 0 ? '少亏' : '多亏') : (dual.delta > 0 ? '领先' : '落后');
+    text('dual-gap', num(dual.delta) === 0 ? '两盘同期盈亏持平'
+      : (bothLost ? '两盘都亏损，理论盘' : '理论盘') + gap + ' ' + money(Math.abs(dual.delta)) + ' 元');
+    renderBook('main', state, mainRunning);
+    renderBook('theory', state, dual.running);
+    $('dual-history').hidden = !started;
+    if (started && $('dual-history').open) renderDualHistory();
+    drawDualChart();
+  }
+
+  function renderDualHistory() {
+    const { book, record } = dualView;
+    const stats = model.state?.dual?.[book];
+    if (!stats) return;
+    const rows = array(stats[record]).slice(0, 50);
+    const key = JSON.stringify([book, record, rows]);
+    if (dualView.history === key) return;
+    const fills = record === 'fills';
+    const label = (book === 'main' ? '主盘' : '理论盘') + '同期' + (fills ? '成交' : '委托');
+    $('dual-table').setAttribute('aria-label', label);
+    const head = el('tr');
+    const columns = fills ? ['成交时间', '合约 / 动作', '价格 / 手数', '手续费与佣金', '平仓净盈亏', '说明']
+      : ['委托时间', '合约 / 动作', '价格 / 手数', '状态', '说明'];
+    columns.forEach((name, i) => head.append(el('th', i === 2 || (fills && [3, 4].includes(i)) ? 'number' : '', name)));
+    $('dual-columns').replaceChildren(head);
+    const body = $('dual-rows');
+    body.replaceChildren();
+    if (!rows.length) emptyTable(body, columns.length, '暂无' + label + '记录');
+    for (const item of rows) {
+      const row = el('tr');
+      const closing = item.action === 'close';
+      const action = closing && item.side ? 'close_' + item.side : item.action;
+      const rule = [regimes[item.regime], entryRules[item.rule]].filter(Boolean).join(' · ');
+      row.append(cell(time(isoTime(item), true)), cell(item.symbol || '—', '', actionLabels[action] || item.action),
+        cell(price(first(item.fill_price, item.price, item.limit_price)) + ' / ' + count(item.quantity) + '手', 'number'));
+      if (fills) row.append(cell(money(first(item.fees?.total, item.total_fees, item.fees)), 'number'), amountCell(closing ? item.net_pnl : null));
+      else row.append(cell(statusLabels[item.status] || item.status || '—'));
+      row.append(cell(readableAI(item.reason) || '—', 'table-reason', rule || item.strategy_version));
+      body.append(row);
+    }
+    dualView.history = key;
+  }
+
+  function renderRegimes(study) {
+    $('regimes').hidden = $('regimes-link').hidden = !study;
+    if (!study) { $('regime-alert').hidden = true; regimeView.rendered = null; return; }
+    const { stage, selected, error } = regimeView;
+    const key = JSON.stringify([stage, selected, error, study]);
+    if (key === regimeView.rendered) return;
+    const rows = array(study.rows);
+    const passed = rows.filter((r) => r.status === 'pass');
+    $('regime-alert').hidden = !study.enabled || study.busy || Boolean(study.error) || !passed.length;
+    text('regime-alert-text', passed.map((r) => r.name).join('、') + '通过分行情研究检验。主模拟盘仍按原规则执行。');
+    const source = study.source || {};
+    const plan = rows.find((r) => r.id === selected) || rows[0];
+    const stats = (id) => rows.find((r) => r.id === id)?.stages?.[stage];
+    const base = stats('base');
+    const combo = stats('switch');
+    renderStudyStatus('regimes', study, error || study.error);
+    text('regimes-current', study.current ? '最近识别 · ' + (regimes[study.current] || study.current) : '等待实时行情');
+    const limit = model.state?.risk_limits?.planned_risk_per_trade_cny;
+    text('regimes-risk', '日内改版和组合的单笔风险上限，取账户权益（不含浮盈亏）的 0.5% 与' +
+      (num(limit) === null ? '账户单笔上限' : ' ' + count(limit) + ' 元') + '中的较小值。不够一手就跳过。');
+    text('regimes-note', (source.days ? (source.symbol || 'IF') + ' · ' + count(source.days) + ' 个交易日。' : '') +
+      (source.fixed === false ? '近期缓存只供预览。' : '') + '历史行情已经看过，末段仅用于复核。并行模拟从本组启动时另行记录 v2 对照。研究结果不会切换主模拟账户。');
+    if (!plan) { regimeView.rendered = key; return; }
+    document.querySelectorAll('[data-regime-stage]').forEach((button) => {
+      const active = button.dataset.regimeStage === stage;
+      classed(button, 'selected', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    text('regimes-period', studyPeriod(study, stage, base));
+    const intraday = ['breakout', 'elder', 'range', 'switch'].map(stats);
+    const allLost = intraday.every((s) => s?.trades > 0 && s.net < 0);
+    const outcome = combo?.trades > 0 && num(combo.net) !== null
+      ? '切换组合净' + (combo.net > 0 ? '赚 ' : combo.net < 0 ? '亏 ' : '盈亏 ') + money(Math.abs(combo.net)) + ' 元'
+      : '切换组合暂无平仓记录';
+    text('regimes-outcome', (allLost ? '四套日内方案均亏损，' : '') + outcome);
+    let comparison = '等待组合与本组 v2 均有平仓记录';
+    if (base?.trades > 0 && combo?.trades > 0 && num(base.net) !== null && num(combo.net) !== null) {
+      const delta = combo.net - base.net;
+      comparison = base.net < 0 && combo.net < 0 && delta !== 0
+        ? '组合比固定 v2 ' + (delta > 0 ? '少亏 ' : '多亏 ') + money(Math.abs(delta)) + ' 元'
+        : '相对本组 v2 的净额差 ' + signedMoney(delta) + ' 元';
+      comparison += '，平仓 ' + count(combo.trades) + ' 笔，v2 平仓 ' + count(base.trades) + ' 笔';
+    }
+    text('regimes-comparison', comparison);
+    const body = $('regimes-body');
+    rows.forEach((row, index) => {
+      const tr = studyRow(body, index, row, { selected: plan, detail: 'regimes-detail', key: 'rule' });
+      const s = row.stages?.[stage];
+      const verdict = cell('');
+      verdict.append(trialBadge(row.status));
+      let empty = '无成交';
+      if (!s) empty = stage === 'forward' && row.status === 'reference' ? '仅历史' : '待回测';
+      else if (s.open) empty = '尚未平仓';
+      else if (s.risk_rejected > 0 && s.risk_rejected === s.signals) empty = '风险超限';
+      else if (s.ratio_rejected > 0 && s.ratio_rejected === s.signals) empty = '盈亏比不足';
+      else if (s.ready_days === 0 && row.status === 'reference') empty = '天数不足';
+      const net = s?.trades > 0 ? amountCell(s.net) : cell(empty, 'number no-trade');
+      if (s?.open && s.trades > 0) net.append(el('span', 'table-secondary', '有未平仓'));
+      tr.append(net, amountCell(s?.mean_r, formatR), cell(count(s?.trades), 'number'), amountCell(s?.expectancy),
+        cell(profitFactor(s || {}), 'number'), cell(money(s?.max_drawdown), 'number'), verdict);
+    });
+    while (body.rows.length > rows.length) body.deleteRow(-1);
+    renderRegimeDetail(plan, stage);
+    regimeView.rendered = key;
+  }
+
+  function renderRegimeDetail(plan, stage) {
+    const s = plan.stages?.[stage];
+    $('regimes-name').replaceChildren(el('span', '', plan.name), trialBadge(plan.status));
+    let explanation = '';
+    if (plan.status === 'reference') explanation = 'N 是按 20 日周期平滑计算的每日真实波幅，2N 是它的两倍。';
+    if (plan.id === 'elder') explanation = 'EMA13 是更重视近期价格的 13 根均线。力度指数用收盘价变动和成交量衡量买卖力度。';
+    if (plan.id === 'elder' || plan.id === 'range') explanation += 'ATR14 是最近 14 根 K 线的平均真实波幅。';
+    text('regimes-rule', (plan.description || '') + explanation);
+    const counts = [];
+    if (!s) counts.push(stage === 'forward' && plan.status === 'reference' ? '日线规则仅作历史对照，不参加并行模拟。' : '等待本阶段数据。');
+    if (plan.id !== 'base') {
+      if (num(s?.ready_days) !== null) counts.push('指标就绪 ' + count(s.ready_days) + ' 天');
+      if (s?.filtered > 0) counts.push('先按上次盈利过滤 ' + count(s.filtered) + ' 次');
+      if (num(s?.signals) !== null) counts.push((s.filtered > 0 ? '过滤后信号 ' : '信号 ') + count(s.signals) + ' 次');
+      for (const [field, reason] of [['risk_rejected', '风险超限'], ['ratio_rejected', '净盈亏比不足'],
+        ['other_rejected', '冷却、尾盘等限制'], ['margin_rejected', '保证金不足'], ['daily_rejected', '当日亏损限制'],
+        ['unit_rejected', '一手超过单位风险上限']]) {
+        if (s?.[field] > 0) counts.push(reason + ' ' + count(s[field]) + ' 次');
+      }
+      if (num(s?.min_risk) !== null) counts.push('最低单手计划风险 ' + money(s.min_risk) + ' 元');
+    }
+    if (s && !s.trades) counts.push(s.open ? '持仓尚未平仓' : '无成交，不计盈利');
+    text('regimes-signals', counts.join(' · '));
+    $('regimes-signals').hidden = !counts.length;
+    $('regimes-metrics').hidden = !s?.trades;
+    if (s?.trades) renderStudyMetrics('regimes', s);
+    const groups = $('regimes-groups');
+    groups.replaceChildren();
+    if (s?.trades) {
+      addBreakdown(groups, '按入场时的行情', s.by_regime, regimes);
+      if (plan.id === 'switch') addBreakdown(groups, '按实际入场规则', s.by_rule, entryRules, true);
+    }
+    renderStudyChecks('regimes', plan);
+  }
+
+  function addBreakdown(container, label, groups, names, includeEmpty = false) {
+    const keys = [...new Set([...Object.keys(names), ...Object.keys(groups || {})])].filter((k) => includeEmpty || groups?.[k]?.trades > 0);
+    if (!keys.length) return;
+    const table = el('table', 'regime-breakdown');
+    table.append(el('caption', '', label));
+    const head = el('thead');
+    const headers = head.insertRow();
+    for (const [index, title] of ['分类', '笔数', '净盈亏（元）', '平均 R'].entries()) {
+      const heading = el('th', index ? 'number' : '', title);
+      heading.scope = 'col';
+      headers.append(heading);
+    }
+    const body = el('tbody');
+    for (const key of keys) {
+      const s = groups?.[key] || { trades: 0, net: null, mean_r: null };
+      body.insertRow().append(cell(names[key] || key), cell(count(s.trades), 'number'), amountCell(s.net), amountCell(s.mean_r, formatR));
+    }
+    table.append(head, body);
+    container.append(table);
   }
 
   function renderStrategy(strategy) {
@@ -893,6 +1211,56 @@
     } else $('chart-tooltip').hidden = true;
   }
 
+  function drawDualChart() {
+    const dual = model.state?.dual;
+    if (!dual?.main || !dual.theory || !dual.started_at) {
+      $('dual-plot').hidden = $('dual-empty').hidden = true;
+      return;
+    }
+    const books = [dual.main, dual.theory];
+    const hasFills = books.some((s) => s.trades || s.position || array(s.fills).length);
+    const series = books.map((s) => array(s.curve).map((point) => ({
+      t: dateOf(point.time)?.getTime(), value: num(point.pnl),
+    })).filter((p) => Number.isFinite(p.t) && p.value !== null));
+    const points = series.flat();
+    const start = Math.min(...points.map((p) => p.t));
+    const end = Math.max(...points.map((p) => p.t));
+    const show = hasFills && end > start && series.every((line) => line.length >= 2);
+    $('dual-plot').hidden = !show;
+    $('dual-empty').hidden = show;
+    if (!show) {
+      text('dual-empty', hasFills ? '等待两盘积累同期权益采样。' : '两盘同期均无成交。首笔成交后显示盈亏曲线。');
+      return;
+    }
+    const view = canvasContext($('dual-chart'));
+    if (!view) return;
+    const { ctx, width, height } = view;
+    const high = Math.max(0, ...points.map((p) => p.value));
+    const low = Math.min(0, ...points.map((p) => p.value));
+    const x = (t) => 72 + (t - start) / (end - start) * (width - 78);
+    const y = (value) => high === low ? height / 2 : 12 + (high - value) / (high - low) * (height - 44);
+    ctx.font = '10px "Segoe UI", sans-serif';
+    ctx.fillStyle = '#61708a'; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+    ctx.lineWidth = 1;
+    for (const value of new Set([0, high, low])) {
+      if (value && Math.abs(y(value) - y(0)) < 13) continue;
+      ctx.strokeStyle = value ? '#edf1f7' : '#cdd8ea';
+      ctx.beginPath(); ctx.moveTo(72, y(value)); ctx.lineTo(width - 6, y(value)); ctx.stroke();
+      ctx.fillText(money(value), 64, y(value), 62);
+    }
+    ctx.fillText(time(end, true), width - 6, height - 10);
+    ctx.textAlign = 'left'; ctx.fillText(time(start, true), width < 295 ? 0 : 72, height - 10);
+    series.forEach((line, index) => {
+      ctx.strokeStyle = index ? '#8351b8' : '#3765e9';
+      ctx.lineWidth = 2;
+      ctx.setLineDash(index ? [6, 4] : []);
+      ctx.beginPath();
+      line.forEach((p, i) => i ? ctx.lineTo(x(p.t), y(p.value)) : ctx.moveTo(x(p.t), y(p.value)));
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+  }
+
   function drawSparkline() {
     const view = canvasContext($('equity-sparkline')); if (!view) return;
     const { ctx, width, height } = view;
@@ -906,6 +1274,36 @@
   }
 
   document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => control(button.dataset.action)));
+  $('theory-close').addEventListener('click', () => {
+    if ($('theory-close').disabled) return;
+    dualView.closing = model.state.dual.theory.position.opened_at;
+    theoryResult('');
+    updateControls();
+    $('theory-cancel').focus();
+  });
+  $('theory-cancel').addEventListener('click', () => {
+    dualView.closing = null;
+    updateControls();
+    $('theory-close').focus();
+  });
+  $('theory-accept').addEventListener('click', () => {
+    updateControls();
+    if (dualView.closing) control('theory_close', { position_id: dualView.closing });
+  });
+  $('dual-history').addEventListener('toggle', () => {
+    if ($('dual-history').open) renderDualHistory();
+  });
+  for (const key of ['book', 'record']) {
+    const buttons = document.querySelectorAll('[data-' + key + ']');
+    buttons.forEach((button) => button.addEventListener('click', () => {
+      dualView[key] = button.dataset[key];
+      buttons.forEach((item) => {
+        classed(item, 'selected', item === button);
+        item.setAttribute('aria-pressed', String(item === button));
+      });
+      renderDualHistory();
+    }));
+  }
   document.querySelectorAll('[data-stage]').forEach((button) => button.addEventListener('click', () => {
     trialView.confirmation = null;
     trialView.stage = button.dataset.stage;
@@ -943,6 +1341,22 @@
       renderTrials(model.state?.trials);
     }
   });
+  document.querySelectorAll('[data-regime-stage]').forEach((button) => button.addEventListener('click', () => {
+    regimeView.stage = button.dataset.regimeStage;
+    renderRegimes(model.state?.regimes);
+  }));
+  $('regime-alert').addEventListener('click', () => {
+    regimeView.selected = array(model.state?.regimes?.rows).find((r) => r.status === 'pass')?.id || 'switch';
+    renderRegimes(model.state?.regimes);
+    document.querySelectorAll('.nav-link').forEach((link) => classed(link, 'active', link.id === 'regimes-link'));
+  });
+  $('regimes-body').addEventListener('click', (event) => {
+    const button = event.target.closest('tr')?.querySelector('[data-rule]');
+    if (button) {
+      regimeView.selected = button.dataset.rule;
+      renderRegimes(model.state?.regimes);
+    }
+  });
   $('close-button').addEventListener('click', () => { $('close-confirm').hidden = false; $('confirm-close').focus(); });
   $('cancel-close').addEventListener('click', () => { $('close-confirm').hidden = true; $('close-button').focus(); });
   $('confirm-close').addEventListener('click', () => control('close'));
@@ -961,8 +1375,8 @@
     model.hover = index >= 0 && index < bars.length ? index : -1; drawChart();
   });
   $('market-chart').addEventListener('mouseleave', () => { model.hover = -1; drawChart(); });
-  const resizeObserver = new ResizeObserver(() => { drawChart(); drawSparkline(); });
-  resizeObserver.observe($('chart-wrap')); resizeObserver.observe($('equity-sparkline'));
+  const resizeObserver = new ResizeObserver(() => { drawChart(); drawSparkline(); drawDualChart(); });
+  resizeObserver.observe($('chart-wrap')); resizeObserver.observe($('equity-sparkline')); resizeObserver.observe($('dual-chart'));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { drawChart(); updateClock(); } });
   setInterval(updateClock, 1000);
   bootstrap().catch(() => { /* State polling remains useful while bootstrap recovers. */ });

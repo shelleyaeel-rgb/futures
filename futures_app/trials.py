@@ -28,10 +28,21 @@ def valid_quote(q, now):
 
 
 class Trials:
+    specs = SPECS
+    references = ()
+    report_name = REPORT
+    prefix = "if-forward"
+    lookback = 60
+    signature_of = staticmethod(fingerprint)
+    make_book = staticmethod(new_book)
+
+    def _replay(self):
+        return replay(self.directory, self.config)
+
     def __init__(self, directory: Path, config: dict):
         self.directory, self.config = directory, config
-        self.signature = fingerprint(config)
-        self.path = directory / ("if-forward-" + self.signature[:20] + ".json")
+        self.signature = self.signature_of(config)
+        self.path = directory / (self.prefix + "-" + self.signature[:20] + ".json")
         self.lock = threading.RLock()
         self.busy = False
         self.error = self.forward_error = None
@@ -39,7 +50,7 @@ class Trials:
         self._queue = queue.Queue(maxsize=60)
         self._worker = self._historian = None
         self.history = {}
-        self.forward = {"books": {s["id"]: new_book() for s in SPECS},
+        self.forward = {"books": {s["id"]: self.make_book() for s in self.specs},
                         "signature": self.signature, "observed": {},
                         "started_at": None, "symbol": None, "last_stamp": 0}
         self._invalid = False
@@ -49,16 +60,17 @@ class Trials:
                 if (set(saved["books"]) != set(self.forward["books"])
                         or saved["signature"] != self.signature):
                     raise ValueError("incomplete forward state")
-                for book in saved["books"].values():
-                    summarize(book)
+                for key, book in saved["books"].items():
+                    self._forward_stats(key, book)
                 self.forward = saved
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
             self._invalid = True
             self.forward_error = "并行账本无法读取，已保留原文件并停止验证。"
         try:
-            if (directory / REPORT).exists():
-                saved = json.loads((directory / REPORT).read_text(encoding="utf8"))
-                if saved["signature"] == self.signature and set(saved["results"]) == set(self.forward["books"]):
+            if (directory / self.report_name).exists():
+                saved = json.loads((directory / self.report_name).read_text(encoding="utf8"))
+                expected = {s["id"] for s in (*self.specs, *self.references)}
+                if saved["signature"] == self.signature and set(saved["results"]) == expected:
                     self.history = saved
         except (OSError, ValueError, KeyError, TypeError):
             self.error = "历史报告无法读取，请重新回测。"
@@ -86,11 +98,11 @@ class Trials:
             self.token = uuid.uuid4().hex
             self._historian = threading.Thread(target=self._backtest, name="if-backtest", daemon=True)
             self._historian.start()
-            return {"status": "accepted", "message": "正在按交易日分别检验五组规则。"}
+            return {"status": "accepted", "message": "正在按交易日分别检验各组规则。"}
 
     def _backtest(self):
         try:
-            report = replay(self.directory, self.config)
+            report = self._replay()
             with self.lock:
                 self.history = report
         except Exception as exc:
@@ -110,7 +122,7 @@ class Trials:
             return
         old = market.get("previous_quote") or {}
         try:
-            self._queue.put_nowait((quote, market.get("bars_1m", [])[-60:],
+            self._queue.put_nowait((quote, market.get("bars_1m", [])[-self.lookback:],
                                     market.get("bars_5m", [])[-60:], allow_entry,
                                     market.get("main_symbol") or quote["symbol"],
                                     old if valid_quote(old, now) else {}))
@@ -162,39 +174,52 @@ class Trials:
         f["last_stamp"] = at
         # Pausing the main account must not earn days of forward validation.
         # Count a day only after observing at least 90% of its trading minutes.
-        if allow_entry and new_minute and len(one) >= 15 and len(five) >= 22:
+        observed, dirty = self._advance(books, quote, one, five, allow_entry, new_minute)
+        if allow_entry and observed:
             day = parse_time(quote["datetime"]).date().isoformat()
             f["observed"][day] = f["observed"].get(day, 0) + 1
-        dirty = new_minute
-        for spec in SPECS:
+        if dirty or new_minute:
+            write_json(self.path, f)
+
+    def _advance(self, books, quote, one, five, allow_entry, new_minute):
+        dirty = False
+        for spec in self.specs:
             book = books[spec["id"]]
             protected = book["position"] is not None
             live_step(book, spec, self.config, quote, one, five, allow_entry=allow_entry)
             dirty |= protected or book["position"] is not None
-        if dirty:
-            write_json(self.path, f)
+        return new_minute and len(one) >= 15 and len(five) >= 22, dirty
+
+    def _forward_stats(self, key, book):
+        return summarize(book)
+
+    def _checks(self, stages, baseline, neighbors):
+        return evaluate(stages, baseline, neighbors)
 
     def _rows(self):
         results = self.history.get("results", {})
         fixed = self.history.get("source", {}).get("fixed", False)
         rows = []
-        for spec in SPECS:
+        for spec in self.specs:
             key = spec["id"]
             history = results.get(key, {})
-            forward = summarize(self.forward["books"][key])
+            forward = self._forward_stats(key, self.forward["books"][key])
             forward["days"] = sum(minutes >= 216 for minutes in self.forward["observed"].values())
             stages = {**history.get("stages", {}), "forward": forward}
             neighbors = history.get("neighbors", [])
             checks = []
             status = "base"
             if key != "base":
-                checks = evaluate(stages, rows[0]["stages"], neighbors)
+                checks = self._checks(stages, rows[0]["stages"], neighbors)
                 if not fixed:
                     checks.insert(0, dict(label="固定历史行情", detail="近期缓存不能用于正式验收。", status="pending"))
                 statuses = {check["status"] for check in checks}
                 status = "fail" if "fail" in statuses else "pass" if statuses == {"pass"} else "pending"
             rows.append(dict(id=key, name=spec["name"], description=spec["description"],
                              checks=checks, stages=stages, neighbors=neighbors, status=status))
+        for spec in self.references:
+            stages = results.get(spec["id"], {}).get("stages", {})
+            rows.append(dict(**spec, stages=stages, checks=[], neighbors=[], status="reference"))
         return rows
 
     def state(self, active=None):

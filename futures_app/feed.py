@@ -68,7 +68,8 @@ def bars_snapshot(frame, duration: int, current: dt.datetime | None = None) -> l
     return result
 
 
-def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = None) -> int:
+def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = None,
+                  theory_symbol: str | None = None) -> int:
     """Write only safe JSON to stdout; authentication/logging remains isolated."""
     original_stdout = sys.stdout
 
@@ -105,9 +106,16 @@ def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = 
                 previous_symbol = trial_symbol if trial_symbol and CONTRACT.fullmatch(trial_symbol) else None
                 previous = (api.get_quote(previous_symbol)
                             if previous_symbol and previous_symbol != active_symbol else None)
-                length = min(10000, max(300, int(config.get("market", {}).get("history_bars", 2400))))
+                theory = (api.get_quote(theory_symbol)
+                          if theory_symbol and CONTRACT.fullmatch(theory_symbol) else None)
+                dual = config.get("dual_paper", {}).get("enabled")
+                # The intraday study needs a rolling 1,200 completed minutes
+                # plus the current, still forming minute.
+                minimum = 1201 if dual or config.get("regimes", {}).get("enabled") else 300
+                length = min(10000, max(minimum, int(config.get("market", {}).get("history_bars", 2400))))
                 bars1 = api.get_kline_serial(focus, 60, data_length=length)
                 bars5 = api.get_kline_serial(focus, 300, data_length=max(600, length // 5))
+                active_bars = api.get_kline_serial(active_symbol, 60, data_length=length) if dual and focus != active_symbol else None
                 phase = "stream"
                 last_emit = 0.0
                 while True:
@@ -122,6 +130,7 @@ def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = 
                             quote = active_quote
                             bars1 = api.get_kline_serial(focus, 60, data_length=length)
                             bars5 = api.get_kline_serial(focus, 300, data_length=max(600, length // 5))
+                        active_bars = api.get_kline_serial(active_symbol, 60, data_length=length) if dual and focus != active_symbol else None
                     if time.monotonic() - last_emit < 1:
                         continue
                     last_emit = time.monotonic()
@@ -134,6 +143,8 @@ def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = 
                         "quote": snap,
                         "active_quote": quote_snapshot(active_quote, active_symbol),
                         "previous_quote": quote_snapshot(previous, previous_symbol) if previous is not None else None,
+                        "theory_quote": quote_snapshot(theory, theory_symbol) if theory is not None else None,
+                        "active_bars_1m": bars_snapshot(active_bars, 60) if active_bars is not None else [],
                         "bars_1m": bars_snapshot(bars1, 60),
                         "bars_5m": bars_snapshot(bars5, 300),
                         "last_received_at": iso_now(),
@@ -162,6 +173,7 @@ class MarketFeed:
         self._process = None
         self._holding_symbol = None
         self.trial_symbol = None
+        self.theory_symbol = None
         self._last_packet = 0.0
         self._last_cache = 0.0
         self._state = {"status": "disconnected", "quote": None, "bars_1m": [], "bars_5m": [], "error": None}
@@ -240,6 +252,8 @@ class MarketFeed:
                 arguments.extend(["--holding-symbol", self._holding_symbol])
             if self.trial_symbol:
                 arguments.extend(["--trial-symbol", self.trial_symbol])
+            if self.theory_symbol:
+                arguments.extend(["--theory-symbol", self.theory_symbol])
             with self._lock:
                 self._state["status"] = "connecting" if attempts == 0 else "reconnecting"
                 self._last_packet = time.monotonic()
@@ -276,6 +290,7 @@ if __name__ == "__main__":
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--holding-symbol")
     parser.add_argument("--trial-symbol")
+    parser.add_argument("--theory-symbol")
     args = parser.parse_args()
     if args.worker:
-        raise SystemExit(market_worker(args.holding_symbol, args.trial_symbol))
+        raise SystemExit(market_worker(args.holding_symbol, args.trial_symbol, args.theory_symbol))

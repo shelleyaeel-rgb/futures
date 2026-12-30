@@ -75,7 +75,7 @@ def _series(raw, fixed):
     return segments, dates
 
 
-def _replay(days, fixed, config):
+def _periods(days, fixed):
     segments, dates = _series(days, fixed)
     count = len(dates)
     cuts = [0, count * 3 // 5, count * 4 // 5, count]
@@ -88,6 +88,11 @@ def _replay(days, fixed, config):
     # Whole history is a separate continuous run. Each independent sample
     # begins flat; prior closed bars can warm its indicators, never its PnL.
     ranges = dict(zip(PHASES, zip(cuts, cuts[1:])), history=(0, count))
+    return segments, source, ranges
+
+
+def _replay(days, fixed, config):
+    segments, source, ranges = _periods(days, fixed)
     books = {s["id"]: {key: new_book() for key in ranges} for s in SPECS}
     adjacent = defaultdict(list)
     for spec in SPECS:
@@ -123,16 +128,20 @@ def _replay(days, fixed, config):
     return {"signature": fingerprint(config), "source": source, "results": results, "as_of": iso_now()}, trades
 
 
-def replay(directory: Path, config: dict):
-    days, fixed = _input(directory)
-    report, trades = _replay(days, fixed, config)
-    path = directory / "if-trial-fills.json.gz"
+def _save(directory, report_name, fills_name, report, trades):
+    path = directory / fills_name
     tmp = path.with_suffix(".tmp")
     with gzip.open(tmp, "wt", encoding="utf8") as f:
         json.dump({"as_of": report["as_of"], "trades": trades}, f, allow_nan=False, separators=(",", ":"))
     tmp.replace(path)
-    write_json(directory / REPORT, report)
+    write_json(directory / report_name, report)
     return report
+
+
+def replay(directory: Path, config: dict):
+    days, fixed = _input(directory)
+    report, trades = _replay(days, fixed, config)
+    return _save(directory, REPORT, "if-trial-fills.json.gz", report, trades)
 
 
 if __name__ == "__main__":
