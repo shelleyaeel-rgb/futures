@@ -17,6 +17,7 @@
     <nav aria-label="主要导航">
       <a class="nav-link active" href="#overview"><span class="nav-icon" aria-hidden="true">▦</span>交易总览</a>
       <a class="nav-link" href="#portfolio"><span class="nav-icon" aria-hidden="true">▤</span>持仓与成交</a>
+      <a class="nav-link" href="#trials" id="trials-link" title="策略验证" hidden><span class="nav-icon" aria-hidden="true">≋</span>策略验证</a>
       <a class="nav-link" href="#strategy"><span class="nav-icon" aria-hidden="true">⌘</span><span id="strategy-nav-label">今日规则</span></a>
       <a class="nav-link" href="#reviews"><span class="nav-icon" aria-hidden="true">◷</span>交易复盘</a>
       <a class="nav-link" href="#assumptions"><span class="nav-icon" aria-hidden="true">⚑</span>风控与成本</a>
@@ -34,6 +35,7 @@
       <div class="page-heading"><div><div class="eyebrow">AI PAPER TRADING</div><h1>交易总览 <span class="badge badge-neutral">模拟账户</span></h1><p>沪深300股指期货 · 行情驱动，风险独立管理</p></div><div class="page-actions"><button id="check-button" class="button button-ghost" data-action="check" title="检查当前行情连接和模型配置状态"><span aria-hidden="true">↻</span> 检查状态</button><button id="pause-button" class="button button-secondary" data-action="pause" disabled><span aria-hidden="true">Ⅱ</span> 暂停开仓</button><button id="start-button" class="button button-primary" data-action="start" disabled><span aria-hidden="true">▶</span> 启动自动模拟</button></div></div>
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
       <div id="runtime-strip" class="runtime-strip"><div><span id="runtime-dot" class="status-dot"></span><strong id="runtime-label">等待账户状态</strong><span id="runtime-description">正在读取本地模拟账户与实时行情</span></div><span id="session-label" class="session-label">交易时段待确认</span></div>
+      <a id="trial-alert" href="#trials" hidden><strong id="trial-alert-text"></strong><span>查看策略验证 →</span></a>
 
       <section class="metric-grid" aria-label="账户关键数据">
         <article class="metric-card"><div class="metric-label">账户净值 <span>CNY</span></div><div id="metric-equity" class="metric-value">—</div><div class="metric-foot">初始资金 <span id="metric-initial">—</span><canvas id="equity-sparkline" aria-label="账户净值变化"></canvas></div></article>
@@ -66,6 +68,70 @@
         <div id="trades-view" class="table-view" role="tabpanel" aria-labelledby="tab-trades"><div class="table-scroll"><table><thead><tr><th>成交时间</th><th>合约 / 方向</th><th class="number">价格 / 手数</th><th class="number">手续费与佣金</th><th class="number">平仓净盈亏</th><th>策略 / 成本版本</th></tr></thead><tbody id="trades-body"><tr><td colspan="6" class="empty-cell">暂无成交记录</td></tr></tbody></table></div></div>
         <div id="orders-view" class="table-view" role="tabpanel" aria-labelledby="tab-orders" hidden><div class="table-scroll"><table><thead><tr><th>委托时间</th><th>合约 / 动作</th><th>状态</th><th class="number">价格 / 手数</th><th>说明</th></tr></thead><tbody id="orders-body"><tr><td colspan="5" class="empty-cell">暂无委托记录</td></tr></tbody></table></div></div>
         <div id="decisions-view" class="table-view" role="tabpanel" aria-labelledby="tab-decisions" hidden><div class="table-scroll"><table><thead><tr><th>分析时间</th><th>动作</th><th>风险</th><th>判断理由</th><th>策略版本</th></tr></thead><tbody id="decisions-body"><tr><td colspan="5" class="empty-cell">暂无AI决策记录</td></tr></tbody></table></div></div>
+      </section>
+
+      <section id="trials" class="panel trial-panel" aria-labelledby="trials-title" hidden>
+        <div class="panel-heading">
+          <div><div class="section-kicker">STRATEGY TESTS</div><h2 id="trials-title">策略验证</h2></div>
+          <div class="panel-actions">
+            <span id="trials-status" class="badge badge-neutral"></span>
+            <button id="backtest-button" class="button button-secondary" data-action="backtest" disabled>重新回测</button>
+          </div>
+        </div>
+        <p id="trials-message" class="trial-note" role="status" hidden></p>
+        <div id="trials-report" hidden>
+          <div class="trial-toolbar">
+            <div id="trials-phases" class="segmented" role="group" aria-label="验证阶段">
+              <button data-stage="test" class="selected" aria-pressed="true">独立检验</button>
+              <button data-stage="forward" aria-pressed="false">并行模拟</button>
+              <button data-stage="history" aria-pressed="false">历史合计</button>
+              <button data-stage="train" aria-pressed="false">研究段</button>
+              <button data-stage="validation" aria-pressed="false">选参段</button>
+            </div>
+            <span id="trials-period"></span>
+          </div>
+          <div class="trial-summary"><strong id="trials-outcome"></strong><span id="trials-progress"></span></div>
+          <div class="table-scroll">
+            <table aria-label="各方案在所选阶段的扣费后表现，金额单位为元">
+              <thead>
+                <tr>
+                  <th scope="col">选择方案</th>
+                  <th scope="col" class="number">平仓净盈亏（元）</th>
+                  <th scope="col" class="number">相对 v2</th>
+                  <th scope="col" class="number">平仓笔数</th>
+                  <th scope="col" class="number">平均每笔</th>
+                  <th scope="col" class="number" title="盈利交易合计净赚金额与亏损交易合计净亏金额的比值">盈利因子</th>
+                  <th scope="col" class="number">最大回撤</th>
+                  <th scope="col">整体验收</th>
+                </tr>
+              </thead>
+              <tbody id="trials-body"></tbody>
+            </table>
+          </div>
+          <div class="trial-detail" id="trials-detail">
+            <h3 id="trials-name"></h3>
+            <p id="trials-rule"></p>
+            <div class="trial-change" id="trial-change" hidden>
+              <strong id="trial-eligibility"></strong>
+              <button id="trial-request" type="button" class="button button-primary" disabled></button>
+            </div>
+            <div id="trial-confirm" class="inline-confirm" hidden>
+              <div><strong id="trial-prompt"></strong><span id="trial-explanation"></span></div>
+              <div>
+                <button id="trial-cancel" type="button" class="button button-secondary">取消</button>
+                <button id="trial-accept" type="button" class="button button-primary" aria-describedby="trial-prompt trial-explanation" disabled>确认切换</button>
+              </div>
+            </div>
+            <dl id="trials-metrics"></dl>
+            <p id="trials-stress">压力测试将手续费和佣金各增加 50%，开仓和平仓各多计 1 跳滑点。</p>
+            <p id="trials-neighbors" hidden></p>
+            <details id="trials-checks">
+              <summary id="trials-caption"></summary>
+              <ul id="trials-gates"></ul>
+            </details>
+          </div>
+        </div>
+        <div class="panel-footnote" id="trials-note"></div>
       </section>
 
       <div class="lower-grid"><section id="strategy" class="panel strategy-panel" aria-labelledby="strategy-title"><div class="panel-heading"><div><div id="strategy-kicker" class="section-kicker">DAILY RULES</div><h2 id="strategy-title">今日规则与市场依据</h2></div><span id="strategy-version" class="badge badge-blue">等待策略</span></div><div class="strategy-summary"><h3 id="strategy-name">等待策略信息</h3><p id="strategy-description">以 v2 为基础生成当日参数，已有持仓沿用开仓版本。</p></div><div id="evolution-steps" class="evolution-steps" hidden><span><i>1</i>复盘提案</span><b>›</b><span><i>2</i>独立验证</span><b>›</b><span><i>3</i>影子模拟</span><b>›</b><span><i>4</i>启用 / 回退</span></div><div id="strategy-candidates" class="candidate-list"><p class="empty-description">暂无候选策略，等待数据积累。</p></div><div id="strategy-state" class="panel-footnote">仓位、亏损上限与成本假设独立于策略优化。</div></section>

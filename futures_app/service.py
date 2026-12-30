@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import threading
 import time
+import uuid
 
 from futures_probe.secrets import get_secret
 from .ai import DEFAULT_MODEL, LunaAnalyst
@@ -19,6 +20,8 @@ from .feed import MarketFeed
 from .daily_rules import DAILY_BOUNDS, DailyRules
 from .global_market import FACTORS, GlobalMarketFeed
 from .strategy import baseline_decision, build_context
+from .trial_specs import BY_ID, adopted_spec, fixed_strategy
+from .trials import Trials
 
 
 class TradingService:
@@ -40,6 +43,14 @@ class TradingService:
         self.evolution = evolution or StrategyEvolution(self.db_path, self.config)
         self.daily_enabled = bool(self.config.get("daily_rules", {}).get("enabled", False))
         self.daily_rules = DailyRules(self.db_path, self.config["daily_rules"]) if self.daily_enabled else None
+        self.trials = (Trials(self.root / "data", self.config)
+                       if self.daily_enabled and self.config.get("trials", {}).get("enabled") else None)
+        row = self.db.execute("SELECT value FROM app_settings WHERE key='adopted_trial'").fetchone()
+        self._adopted = None
+        if row and self.trials:
+            selection = json.loads(row[0])
+            if selection and selection["signature"] == self.trials.signature:
+                self._adopted = selection["id"]
         self.global_feed = global_feed or GlobalMarketFeed(self.config.get("daily_rules", {}))
         row = self.db.execute("SELECT value FROM app_settings WHERE key='running'").fetchone()
         running = bool(json.loads(row[0])) if row else bool(self.config.get("automatic_trading_enabled", False))
@@ -68,6 +79,10 @@ class TradingService:
     def start(self) -> None:
         snapshot = self.broker.snapshot()
         position = snapshot.get("position")
+        if self.trials:
+            if isinstance(self.feed, MarketFeed):
+                self.feed.trial_symbol = self.trials.forward["symbol"]
+            self.trials.start()
         self.feed.start(position.get("symbol") if position else None)
         self._thread = threading.Thread(target=self._run, name="paper-trading-risk-loop", daemon=True)
         self._thread.start()
@@ -80,6 +95,8 @@ class TradingService:
         self.feed.stop()
         if hasattr(self, "_thread"):
             self._thread.join(timeout=5)
+        if self.trials:
+            self.trials.close()
         with self._lock:
             workers = self._threads + ([self._market_worker] if self._market_worker else [])
         for thread in workers:
@@ -110,8 +127,11 @@ class TradingService:
         position = account.get("position")
         daily = self.daily_rules.state(now_china().date().isoformat()) if self.daily_enabled else None
         strategy = daily["strategy"] if daily else self.evolution.current_strategy()
+        if self._adopted:
+            strategy = fixed_strategy(self._adopted)
         if position and position.get("strategy_version"):
-            strategy = self.evolution.strategy_for_version(position["strategy_version"])
+            held = adopted_spec(position["strategy_version"])
+            strategy = fixed_strategy(held["id"]) if held else self.evolution.strategy_for_version(position["strategy_version"])
         context = build_context(
             quote, market.get("bars_1m", []), market.get("bars_5m", []),
             account, calendar, strategy,
@@ -121,7 +141,7 @@ class TradingService:
         context["information_gaps"] = [calendar["known_events_note"]]
         if not context["execution_allowed"]:
             context["eligible_actions"] = ["hold"]
-        elif daily and not daily["active"] and not position:
+        elif daily and not daily["active"] and not position and not self._adopted:
             context["eligible_actions"] = ["hold"]
             context["data_note"] = "今日规则准备中，等待生成完成。"
         return context
@@ -147,6 +167,10 @@ class TradingService:
                         self.feed.watch_position(position.get("symbol") if position else None)
                         if changed:
                             self.evolution.observe(quote, market.get("bars_1m", []), market.get("bars_5m", []))
+                            if self.trials:
+                                self.trials.submit(market, quote, self.runtime["running"])
+                                if isinstance(self.feed, MarketFeed):
+                                    self.feed.trial_symbol = self.trials.forward["symbol"]
                 interval = self.config["model"]["analysis_interval_seconds"]
                 if self.runtime["running"] and (self.daily_enabled or not self.runtime["model_busy"]) and calendar["session_open"] and market.get("quote_is_fresh") and market.get("status") == "connected":
                     if time.monotonic() - self._last_signal_check >= interval:
@@ -428,6 +452,11 @@ class TradingService:
         signal = json.dumps([quote.get("symbol"), context["strategy"]["version"], bar["datetime"],
                              decision["action"], position.get("opened_at")], ensure_ascii=False)
         with self._lock:
+            # A human may have changed the rule between signal and execution.
+            if not position:
+                version = adopted_spec(decision["strategy_version"])
+                if (version and version["id"]) != self._adopted:
+                    return {"status": "skipped", "message": "策略已变更，等待下一次信号。"}
             if signal == self._last_rule_signal or not self.runtime["running"]:
                 return {"status": "skipped", "message": "该规则信号已处理，等待下一根K线。"}
             self._last_rule_signal = signal
@@ -497,7 +526,37 @@ class TradingService:
 
         return self._launch_model_job(task, "正在生成复盘")
 
-    def control(self, action: str) -> dict:
+    def _change_trial(self, action, key, token):
+        if not self.trials or key not in BY_ID or key == "base":
+            return {"status": "blocked", "message": "方案不可用。"}
+        with self._lock, self.trials.lock:
+            if token != self.trials.token or self.trials.busy:
+                return {"status": "blocked", "message": "验证结果已变化，请刷新后重新确认。"}
+            if self.broker.snapshot().get("position"):
+                return {"status": "blocked", "message": "请在模拟盘空仓时确认切换。"}
+            if action == "adopt":
+                if self._adopted or not self.trials.can_adopt(key, token):
+                    return {"status": "blocked", "message": "当前不可切换，请核对验收结果和正在使用的方案。"}
+                selection = {"id": key, "signature": self.trials.signature}
+                message = "已确认切换至固定 v2 · " + BY_ID[key]["name"]
+            else:
+                if key != self._adopted:
+                    return {"status": "blocked", "message": "当前使用的方案已变化。"}
+                selection = None
+                message = "已确认恢复每日规则。"
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO app_settings VALUES('adopted_trial',?)",
+                                (json.dumps(selection),))
+            self._adopted = key if selection else None
+            self.trials.token = uuid.uuid4().hex
+        self.broker.record_event("control", message, {"trial": key, "action": action})
+        return {"status": "ok", "message": message}
+
+    def control(self, action: str, *, trial_id=None, token=None) -> dict:
+        if action == "backtest" and self.trials:
+            return self.trials.backtest()
+        if action in ("adopt", "restore"):
+            return self._change_trial(action, trial_id, token)
         if action in ("start", "pause"):
             running = action == "start"
             with self._lock:
@@ -541,6 +600,8 @@ class TradingService:
             runtime["daily_rules_ready"] = daily["active"]
             strategy.update(current=daily["strategy"], base=daily["base"], daily=daily, mode="daily",
                             last_review={"message": daily["message"]})
+            if self._adopted:
+                strategy["current"] = fixed_strategy(self._adopted)
             with self._lock:
                 if daily["status"] != "generating" and self._market_supplement.get("generation") == self._market_generation(daily):
                     strategy["latest_market"] = self._market_supplement.get("market")
@@ -556,6 +617,7 @@ class TradingService:
             "orders": history.get("orders", []), "trades": history.get("trades", []),
             "equity_curve": history.get("equity_curve", history.get("equity", [])),
             "ai": ai, "strategy": strategy, "reviews": reviews,
+            "trials": self.trials.state(self._adopted) if self.trials else None,
             "risk_limits": self.config["account"], "cost_assumptions": self.config["simulation_policy"],
             "events": self.broker.events(limit=80),
         })

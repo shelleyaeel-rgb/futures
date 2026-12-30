@@ -3,6 +3,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const model = { state: null, csrf: null, polling: false, busy: false, period: 1, hover: -1, clockOffset: 0, failures: 0, noticeTimer: null };
+  const trialView = { stage: 'test', selected: null, error: '', rendered: null, confirmation: null };
   const actionLabels = { hold: '继续观察', wait: '继续观察', observe: '继续观察', open_long: '开仓做多', open_short: '开仓做空', close: '平仓', close_long: '平多仓', close_short: '平空仓', tighten_stop: '收紧止损', update_stop: '调整止损' };
   const statusLabels = { filled: '已成交', executed: '已执行', not_executed: '仅分析', rejected: '已拒绝', pending: '等待成交', cancelled: '已撤销', canceled: '已撤销', blocked: '已阻止', accepted: '已接受', completed: '已完成', failed: '失败', waiting: '等待验证', pending_validation: '等待验证', pending_validation_samples: '验证样本不足', historical_rejected: '留出验证未通过', contract_changed: '合约变化已停止', superseded: '已被新版替代', insufficient_data: '样本不足', shadow: '影子模拟', shadow_testing: '影子模拟', promoted: '已启用', active: '使用中', rolled_back: '已回退', passed: '验证通过', evaluated: '已评估', draft: '候选方案' };
   const riskLabels = { low: '较低', medium: '中等', moderate: '中等', high: '较高', critical: '高风险', unknown: '未知' };
@@ -20,6 +21,7 @@
   const count = (value) => num(value) === null ? '—' : new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 }).format(Number(value));
   const compact = (value) => num(value) === null ? '—' : compactFormat.format(Number(value));
   const array = (value) => Array.isArray(value) ? value : [];
+  const activeTrial = () => array(model.state?.trials?.rows).find((row) => row.id === model.state.trials.active);
   const text = (id, value) => { const element = $(id); if (element) element.textContent = value === null || value === undefined || value === '' ? '—' : String(value); };
   const classed = (element, name, enabled) => { if (element) element.classList.toggle(name, Boolean(enabled)); };
   const pnl = (id, value, signed = false) => {
@@ -112,6 +114,7 @@
     model.polling = true;
     try {
       const state = await fetchJSON('/api/state');
+      const firstLoad = !model.state;
       model.state = state;
       const serverDate = dateOf(state.server_time);
       if (serverDate) model.clockOffset = serverDate.getTime() - Date.now();
@@ -119,6 +122,10 @@
       $('connection-status').className = 'connection connected';
       $('connection-status').lastElementChild.textContent = '本地服务已连接';
       render(state);
+      if (firstLoad && state.trials && location.hash === '#trials') {
+        document.querySelectorAll('.nav-link').forEach((link) => classed(link, 'active', link.id === 'trials-link'));
+        $('trials').scrollIntoView();
+      }
     } catch (error) {
       model.failures += 1;
       $('connection-status').className = 'connection disconnected';
@@ -136,8 +143,11 @@
     }
   }
 
-  async function control(action) {
+  async function control(action, change) {
     if (model.busy) return;
+    const trialAction = action === 'backtest' || Boolean(change);
+    if (trialAction) trialView.error = '';
+    trialView.confirmation = null;
     model.busy = true;
     updateControls();
     if (action === 'close') $('close-confirm').hidden = true;
@@ -145,8 +155,9 @@
     notify(messages[action] || '正在处理…');
     try {
       if (!model.csrf) await bootstrap();
+      const payload = change ? { action, id: change.id, token: change.token } : { action };
       const requestOptions = {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': model.csrf }, body: JSON.stringify({ action }),
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': model.csrf }, body: JSON.stringify(payload),
       };
       let result;
       try { result = await fetchJSON('/api/control', requestOptions, action === 'check' ? 100000 : 45000); }
@@ -159,14 +170,23 @@
       }
       const defaults = { start: '自动模拟已启动，开仓仍需满足策略与风控条件。', pause: '已暂停新开仓，持仓风控继续运行。', close: '模拟平仓请求已处理，请查看成交与运行记录。', analyze: '分析请求已提交。', review: '复盘请求已提交。', check: '状态检查已完成。' };
       const resultStatus = first(result.status, result.result?.status);
-      const isBlocked = ['failed', 'blocked', 'rejected'].includes(resultStatus);
+      const isBlocked = ['failed', 'blocked', 'rejected', 'busy'].includes(resultStatus);
       let message = plain(first(result.message, result.reason, result.result?.message, result.result?.reason)) || defaults[action];
+      if (trialAction) {
+        message ||= isBlocked ? '操作未完成，请检查当前模拟盘状态。' : change ? '模拟盘规则已切换。' : '回测任务已提交。';
+        if (isBlocked) trialView.error = message;
+      }
       if (action === 'check' && typeof result.model_key_configured === 'boolean') message += result.model_key_configured ? ' 模型密钥已配置。' : ' 模型密钥尚未配置。';
       notify(message, isBlocked ? 'error' : 'success');
       const state = await fetchJSON('/api/state');
       model.state = state; render(state);
     } catch (error) {
-      notify(error.name === 'AbortError' ? '请求仍未返回。请查看运行记录，确认处理状态后再操作。' : error.message || '请求失败，请稍后重试。', 'error', true);
+      const message = error.name === 'AbortError' ? '请求仍未返回。请查看运行记录，确认处理状态后再操作。' : error.message || '请求失败，请稍后重试。';
+      if (trialAction) {
+        trialView.error = message;
+        renderTrials(model.state?.trials);
+      }
+      notify(message, 'error', true);
     } finally { model.busy = false; updateControls(); }
   }
 
@@ -181,6 +201,10 @@
     $('analyze-button').disabled = !ready || model.busy || runtime.model_busy === true || daily?.status === 'ready' || (daily && !model.state?.calendar?.is_trading_day) || ['analyzing', 'running'].includes(model.state?.ai?.status);
     text('analyze-button', daily ? ({ ready: '今日规则已生成', generating: '生成中…', fallback: '重试生成' }[daily.status] || '生成今日规则') : '立即分析');
     $('review-button').disabled = !ready || model.busy || runtime.model_busy === true || model.state?.ai?.review_running === true;
+    const trials = model.state?.trials;
+    $('backtest-button').disabled = !ready || model.busy || !trials?.enabled || trials.busy;
+    text('backtest-button', trials?.busy ? '回测中…' : trials?.as_of ? '重新回测' : '开始回测');
+    updateTrialControls();
     $('close-button').disabled = !ready || model.busy || !model.state?.position;
     $('confirm-close').disabled = model.busy;
     text('start-button', running ? '自动模拟运行中' : '▶ 启动自动模拟');
@@ -197,6 +221,7 @@
     text('runtime-label', running ? '自动模拟运行中' : '自动模拟已暂停');
     text('runtime-description', running ? (open ? '按策略评估交易机会，独立风控持续检查持仓' : '当前休市，保留持仓并等待下一交易时段') : '暂停新开仓，已有持仓仍接受程序风控检查');
     if (account.entry_blocked) text('runtime-description', plain(first(account.entry_block_reason, account.block_reason)) || '风控限制已触发，暂停新开仓');
+    else if (running && activeTrial()) text('runtime-description', '当前使用固定 v2 与「' + activeTrial().name + '」，每日调参仅供参考。');
     else if (running && state.ai?.daily_rules && !state.ai.daily_rules.active) text('runtime-description', '今日规则准备中，持仓保护持续运行');
     classed($('runtime-dot'), 'live', running && !account.entry_blocked);
     classed($('runtime-dot'), 'warning', !running || Boolean(account.entry_blocked));
@@ -238,6 +263,7 @@
     renderAI(state.ai || {}, calendar, runtime);
     renderPosition(state.position, account);
     renderTables(state);
+    renderTrials(state.trials);
     renderStrategy(state.strategy || {});
     renderReviews(state.reviews);
     renderAssumptions(state.cost_assumptions || {}, account, state.risk_limits || {});
@@ -319,8 +345,19 @@
     }
     text('risk-level', daily.base.version);
     $('risk-level').className = 'risk-tag';
-    const policy = daily.strategy.execution;
-    text('closure-assessment', '净盈亏比至少 ' + policy.minimum_net_reward_risk + '，亏损后冷却 ' + policy.loss_cooldown_minutes + ' 分钟。信号与止损止盈由程序统一执行。');
+    const plan = activeTrial();
+    const policy = plan ? model.state.strategy?.current?.execution || daily.strategy.execution : daily.strategy.execution;
+    if (plan) {
+      text('ai-title', '模拟盘规则');
+      text('ai-status', '固定规则');
+      $('ai-status').className = 'badge badge-blue';
+      text('decision-caption', '当前验证方案');
+      text('decision-action', plan.name);
+      text('decision-time', '固定 v2');
+      text('decision-reason', plan.description);
+    }
+    text('closure-assessment', '净盈亏比至少 ' + policy.minimum_net_reward_risk + '，亏损后冷却 ' + policy.loss_cooldown_minutes + ' 分钟。' +
+      (plan ? '每日调参仅供参考，不参与模拟成交。' : '信号与止损止盈由程序统一执行。'));
     const details = $('risk-details'); details.replaceChildren();
     details.append(el('span', '', daily.trading_day), el('span', '', '已尝试 ' + daily.attempts + ' 次'));
     if (daily.error_code) details.append(el('span', '', '生成异常 · ' + daily.error_code));
@@ -403,6 +440,196 @@
     }
   }
 
+  const trialStatuses = {
+    base: ['对照', 'blue'], pending: ['待验证', 'neutral'], pass: ['通过', 'green'], fail: ['未通过', 'amber'],
+  };
+  const trialBadge = (status) => {
+    const [label, style] = trialStatuses[status] || trialStatuses.pending;
+    return el('span', 'badge badge-' + style, label);
+  };
+  const signedMoney = (amount) => (num(amount) > 0 ? '+' : '') + money(amount);
+  function profitFactor(stats) {
+    const factor = num(stats.profit_factor);
+    if (factor === null) return stats.wins > 0 && stats.losses === 0 ? '无亏损' : '—';
+    return factor < 1.2 && factor.toFixed(4) === '1.2000' ? '<1.2000' : factor.toFixed(4);
+  }
+
+  function updateTrialControls() {
+    const trials = model.state?.trials;
+    const row = array(trials?.rows).find((r) => r.id === trialView.selected);
+    const restore = row && row.id === trials.active;
+    const action = restore ? 'restore' : 'adopt';
+    const eligible = row && row.id !== 'base' && (restore || row.status === 'pass');
+    const blocked = !eligible || !trials.token || model.failures || model.busy || model.state.position || trials.busy ||
+      (!restore && (!trials.enabled || trials.active || trials.error));
+    const pending = trialView.confirmation;
+    // Any change to the target or the server's trial revision requires fresh consent.
+    if (pending && (blocked || pending.id !== row.id || pending.action !== action || pending.token !== trials.token)) {
+      trialView.confirmation = null;
+    }
+    $('trial-change').hidden = !eligible || Boolean(trialView.confirmation);
+    $('trial-confirm').hidden = !trialView.confirmation;
+    $('trial-request').disabled = Boolean(blocked);
+    $('trial-accept').disabled = blocked || !trialView.confirmation;
+    if (!eligible) return;
+    text('trial-request', restore ? '恢复每日规则' : '切换模拟盘');
+    text('trial-eligibility', !restore && trials.active ? '请先在使用中的方案下恢复每日规则。'
+      : model.state.position ? '主模拟账户有持仓，空仓后才能切换。'
+      : restore ? '主模拟盘正在使用本方案，每日调参仅供参考。'
+      : '全部条件已通过。确认切换后才会用于主模拟盘。');
+    text('trial-prompt', restore ? '确认停用「' + row.name + '」并恢复每日规则？' : '确认将主模拟盘切换到「' + row.name + '」？');
+    text('trial-explanation', restore ? '下次开仓将按当日规则执行，独立对照继续运行。'
+      : '切换后，主模拟盘仅采用固定 v2 加上这条改动，不使用每日调参。独立对照继续运行。');
+    text('trial-accept', restore ? '确认恢复' : '确认切换');
+  }
+
+  function renderTrials(trials) {
+    $('trials').hidden = $('trials-link').hidden = !trials;
+    if (!trials) { $('trial-alert').hidden = true; trialView.rendered = null; return; }
+    const rows = array(trials.rows);
+    const { stage } = trialView;
+    const baseline = rows.find((row) => row.id === 'base')?.stages?.[stage];
+    const candidates = rows.filter((row) => row.id !== 'base');
+    const passed = candidates.filter((row) => row.status === 'pass');
+    const current = activeTrial();
+    const selected = rows.find((row) => row.id === trialView.selected) || current || passed[0] || candidates[0] || rows[0];
+    trialView.selected = selected?.id;
+    updateTrialControls();
+    // The account polls every two seconds. Keep controls, keyboard focus and open checks intact.
+    const key = JSON.stringify([stage, trialView.selected, trialView.error, trials]);
+    if (key === trialView.rendered) return;
+    $('trial-alert').hidden = !current && (!passed.length || !trials.enabled || Boolean(trials.error) || trials.busy);
+    classed($('trial-alert'), 'warning', current?.status === 'fail');
+    text('trial-alert-text', current
+      ? '主模拟盘正在使用「' + current.name + '」' + (current.status === 'fail' ? '，最新检验未通过，可在空仓时恢复每日规则。' : '，每日调参仅供参考。')
+      : passed.length + ' 个方案通过整体验收，等待你确认是否切换主模拟盘。');
+    const error = trialView.error || trials.error;
+    const message = plain(error || trials.message);
+    const stamp = trials.source?.fixed === false ? '缓存预览 ' : '已回测 ';
+    text('trials-status', !trials.enabled ? '已关闭' : trials.busy ? '回测中' : error ? '验证异常' : trials.as_of ? stamp + time(trials.as_of, true) : '等待行情');
+    $('trials-status').className = 'badge ' + (error ? 'badge-amber' : trials.busy ? 'badge-blue loading-pulse' : 'badge-neutral');
+    $('trials-message').hidden = !message;
+    classed($('trials-message'), 'warning', error);
+    text('trials-message', message);
+    $('trials-report').hidden = !rows.length;
+    const source = trials.source || {};
+    const history = [source.symbol, num(source.bars) !== null && count(source.bars) + ' 根分钟线',
+      num(source.days) !== null && count(source.days) + ' 个交易日'].filter(Boolean).join(' · ');
+    text('trials-note', (history ? history + '。' : '') + (source.fixed === false ? '近期缓存仅供预览，不计入正式验收。' : '') +
+      '各方案按相同成本与固定参数的 v2 比较，不含每日调参。历史按分钟线估算成交，各段分别从空仓开始，历史合计则从头连续回测。样本不足时，盈利仍需验证。');
+    if (!selected) { trialView.rendered = key; return; }
+    const span = stage === 'history' ? source : source.split?.[stage];
+    const captions = { test: '最后 20%', train: '前 60%', validation: '中间 20%', history: '含研究段和选参段' };
+    text('trials-period', stage === 'forward'
+      ? (trials.started_at ? '开始于 ' + time(trials.started_at, true) : '等待实时行情') + ' · 有效交易日 ' + count(baseline?.days) +
+        ' 天 · 今天已观察 ' + count(trials.today_minutes) + ' 分钟，满 216 分钟计 1 天'
+      : captions[stage] + (span?.start && span?.end ? ' · ' + span.start + ' 至 ' + span.end + (span.days ? ' · ' + count(span.days) + ' 个交易日' : '') : ' · 等待回测结果'));
+    document.querySelectorAll('[data-stage]').forEach((button) => {
+      const active = button.dataset.stage === stage;
+      classed(button, 'selected', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    const active = candidates.map((row) => row.stages?.[stage]).filter((s) => s?.trades > 0 && num(s.net) !== null);
+    const baseNet = baseline?.trades > 0 ? num(baseline.net) : null;
+    const profitable = active.filter((s) => s.net > 0);
+    const ahead = profitable.filter((s) => s.net > baseNet);
+    const maxSpread = baseNet === null ? 0 : Math.max(0, ...active.map((s) => Math.abs(s.net - baseNet)));
+    let outcome = '本阶段暂无新方案的平仓记录';
+    if (active.length) {
+      outcome = '已平仓的 ' + active.length + ' 个新方案中，' + profitable.length + ' 个净盈利';
+      if (baseNet !== null && profitable.length) outcome += '，其中 ' + ahead.length + ' 个跑赢 v2';
+      if (active.every((s) => s.net < 0)) {
+        outcome = '已平仓的 ' + active.length + ' 个新方案均亏损';
+        if (baseNet < 0) outcome += '，其中 ' + active.filter((s) => s.net > baseNet).length + ' 个比 v2 少亏';
+      }
+    }
+    text('trials-outcome', outcome);
+    text('trials-progress', '整体验收通过 ' + passed.length + ' / ' + candidates.length);
+
+    const body = $('trials-body');
+    const amount = (n) => cell(signedMoney(n), 'number' + (n > 0 ? ' positive' : n < 0 ? ' negative' : ''));
+    rows.forEach((row, index) => {
+      const s = row.stages?.[stage] || {};
+      const value = s.trades > 0 ? num(s.net) : null;
+      const delta = row.id === 'base' || baseNet === null || value === null ? null : value - baseNet;
+      const tr = body.rows[index] || body.insertRow();
+      if (!tr.cells.length) {
+        const button = el('button', 'trial-select');
+        button.setAttribute('aria-controls', 'trials-detail');
+        tr.insertCell().append(button);
+      }
+      const button = tr.cells[0].firstElementChild;
+      button.textContent = row.name + (row.id === trials.active ? ' · 使用中' : '');
+      button.dataset.trial = row.id;
+      button.setAttribute('aria-pressed', String(row === selected));
+      classed(tr, 'active', row === selected);
+      while (tr.cells.length > 1) tr.deleteCell(-1);
+      const verdict = cell('');
+      verdict.append(trialBadge(row.status));
+      const net = amount(value);
+      if (s.open) net.append(el('span', 'table-secondary', '有未平仓'));
+      const difference = amount(delta);
+      if (delta !== null && maxSpread > 0) {
+        const track = el('span', 'trial-delta');
+        const bar = el('i');
+        const size = Math.abs(delta) / maxSpread * 50;
+        bar.style.width = size + '%';
+        bar.style.left = (delta < 0 ? 50 - size : 50) + '%';
+        track.append(bar);
+        difference.append(track);
+      }
+      tr.append(net, difference, cell(count(s.trades), 'number'), amount(s.expectancy), cell(profitFactor(s), 'number'),
+        cell(money(s.max_drawdown), 'number'), verdict);
+    });
+    while (body.rows.length > rows.length) body.deleteRow(-1);
+    renderTrialDetail(selected, stage);
+    trialView.rendered = key;
+  }
+
+  function renderTrialDetail(row, stage) {
+    const s = row.stages?.[stage] || {};
+    $('trials-name').replaceChildren(el('span', '', row.name), trialBadge(row.status));
+    text('trials-rule', row.description);
+    const metrics = $('trials-metrics');
+    metrics.replaceChildren();
+    const metric = (label, value) => {
+      const item = el('div');
+      item.append(el('dt', '', label), el('dd', '', value));
+      metrics.append(item);
+    };
+    metric('已平仓', count(s.trades) + ' 笔');
+    metric('平均每笔净额', signedMoney(s.expectancy));
+    metric('盈利因子', profitFactor(s));
+    metric('最大回撤', money(s.max_drawdown));
+    metric('胜率', num(s.win_rate) !== null && s.trades > 0 ? (s.win_rate * 100).toFixed(1) + '%' : '—');
+    metric('平均赚 / 平均亏', money(s.avg_win) + ' / ' + money(s.avg_loss));
+    metric('毛盈亏', s.trades > 0 ? signedMoney(s.gross) : '—');
+    metric('手续费与佣金', money(s.fees));
+    metric('平均每笔毛盈亏', s.trades > 0 ? signedMoney(s.gross / s.trades) : '—');
+    metric('平均每笔费用', s.trades > 0 ? money(s.fees / s.trades) : '—');
+    metric('剔除最佳日后', s.trades > 0 ? signedMoney(s.without_best) : '—');
+    metric('压力测试净额', s.trades > 0 ? signedMoney(s.stress_net) : '—');
+    $('trials-stress').hidden = !(s.trades > 0);
+    const neighbors = array(row.neighbors);
+    $('trials-neighbors').hidden = !neighbors.length;
+    text('trials-neighbors', '选参段相邻参数净盈亏（元）　' + neighbors.map((n) =>
+      n.name + '　' + (n.trades > 0 ? signedMoney(n.net) : '—') + '（' + count(n.trades) + ' 笔）').join('　·　'));
+    const checks = array(row.checks);
+    $('trials-checks').hidden = !checks.length;
+    const blocker = checks.find((c) => c.status === 'fail') || checks.find((c) => c.status === 'pending');
+    text('trials-caption', '整体验收条件　' + checks.filter((c) => c.status === 'pass').length + ' / ' + checks.length +
+      ' 项通过' + (blocker ? '　·　' + blocker.label + '　' + blocker.detail : ''));
+    const list = $('trials-gates');
+    list.replaceChildren();
+    for (const check of checks) {
+      const item = el('li');
+      const copy = el('div');
+      copy.append(el('strong', '', check.label), el('p', '', check.detail));
+      item.append(trialBadge(check.status), copy);
+      list.append(item);
+    }
+  }
+
   function renderStrategy(strategy) {
     const current = strategy.current || strategy.active || {};
     text('strategy-version', first(current.version, current.id, strategy.current_version, '等待策略'));
@@ -420,7 +647,7 @@
     }
     text('strategy-description', description || '新策略经独立验证和并行模拟后才会启用；既有持仓保留开仓时的管理计划。');
     const dailyMode = strategy.mode === 'daily';
-    text('strategy-title', dailyMode ? '今日规则与市场依据' : '策略迭代');
+    text('strategy-title', dailyMode ? activeTrial() ? '固定规则与今日市场参考' : '今日规则与市场依据' : '策略迭代');
     text('strategy-nav-label', dailyMode ? '今日规则' : '策略迭代');
     text('strategy-kicker', dailyMode ? 'DAILY RULES' : 'STRATEGY EVOLUTION');
     $('evolution-steps').hidden = dailyMode;
@@ -453,13 +680,13 @@
   function renderDailyStrategy(strategy, container, parametersOpen, originalMarketOpen) {
     const daily = strategy.daily;
     const base = { ...strategy.base.parameters, ...strategy.base.execution };
-    const current = { ...strategy.current.parameters, ...strategy.current.execution };
+    const current = { ...daily.strategy.parameters, ...daily.strategy.execution };
     const labels = { trend_fast: '5分钟快均线', trend_slow: '5分钟慢均线', entry_ma: '1分钟入场均线', atr_period: 'ATR窗口',
       stop_atr: '止损ATR倍数', reward_risk: '目标毛盈亏比', pullback_atr: '回调ATR容差', min_trend_atr: '最小趋势ATR差',
       loss_cooldown_minutes: '亏损后冷却（分钟）', minimum_net_reward_risk: '最低净盈亏比' };
     const parameters = el('details', 'daily-parameters');
     parameters.open = parametersOpen;
-    parameters.append(el('summary', '', 'v2 基础参数与今日参数'));
+    parameters.append(el('summary', '', 'v2 基础参数与今日参数' + (activeTrial() ? '（仅供参考）' : '')));
     const table = el('table'); const head = el('thead'); const headings = el('tr');
     for (const name of ['参数', 'v2 基础', '今日']) headings.append(el('th', '', name));
     head.append(headings); table.append(head);
@@ -679,6 +906,43 @@
   }
 
   document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => control(button.dataset.action)));
+  document.querySelectorAll('[data-stage]').forEach((button) => button.addEventListener('click', () => {
+    trialView.confirmation = null;
+    trialView.stage = button.dataset.stage;
+    renderTrials(model.state?.trials);
+  }));
+  $('trial-alert').addEventListener('click', () => {
+    trialView.confirmation = null;
+    trialView.selected = null;
+    renderTrials(model.state?.trials);
+    document.querySelectorAll('.nav-link').forEach((link) => classed(link, 'active', link.id === 'trials-link'));
+  });
+  $('trial-request').addEventListener('click', () => {
+    updateTrialControls();
+    if ($('trial-request').disabled) return;
+    const { active, token } = model.state.trials;
+    trialView.confirmation = { action: active ? 'restore' : 'adopt', id: trialView.selected, token };
+    updateTrialControls();
+    $('trial-cancel').focus();
+  });
+  $('trial-cancel').addEventListener('click', () => {
+    trialView.confirmation = null;
+    updateTrialControls();
+    $('trial-request').focus();
+  });
+  $('trial-accept').addEventListener('click', () => {
+    updateTrialControls();
+    const change = trialView.confirmation;
+    if (change && !$('trial-accept').disabled) control(change.action, change);
+  });
+  $('trials-body').addEventListener('click', (event) => {
+    const button = event.target.closest('tr')?.querySelector('[data-trial]');
+    if (button) {
+      trialView.confirmation = null;
+      trialView.selected = button.dataset.trial;
+      renderTrials(model.state?.trials);
+    }
+  });
   $('close-button').addEventListener('click', () => { $('close-confirm').hidden = false; $('confirm-close').focus(); });
   $('cancel-close').addEventListener('click', () => { $('close-confirm').hidden = true; $('close-button').focus(); });
   $('confirm-close').addEventListener('click', () => control('close'));

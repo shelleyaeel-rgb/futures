@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .strategy import PARAMETER_BOUNDS, finite_number, protection_prices, validate_execution, validate_parameters
+from .trial_specs import adopted_spec
 
 TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 ZERO = Decimal("0")
@@ -554,6 +555,26 @@ class PaperBroker:
         self._event("position_closed", reason, {"trade_id": trade["id"], "net_pnl": net, "origin": origin})
         return None, self._result("executed", reason, account, None, order_id=order_id, trade=_public(trade))
 
+    def _flat_guard(self, account, position, quote_at):
+        """Queue the adopted closing rule even with no tradable book.
+
+        The deadline belongs to the entry day. A restart the next morning
+        cannot move it forward, and a delayed pre-deadline tick cannot fill it.
+        """
+        spec = adopted_spec(position.get("strategy_version")) if position else None
+        if not spec or spec["kind"] != "flat":
+            return False
+        hour, minute = divmod(spec["value"], 60)
+        deadline = _dt(position["opened_at"]).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        eligible = quote_at is not None and quote_at >= deadline
+        if not position.get("pending_exit") and (eligible or self._now() >= deadline):
+            position["pending_exit"] = "flat"
+            self._event("flat_exit_pending", "已到收盘前平仓时间，等待持仓合约的有效可成交盘口。",
+                        {"symbol": position["symbol"], "deadline": deadline.isoformat(),
+                         "strategy_version": position["strategy_version"]})
+            self._save(account, position)
+        return eligible
+
     def _observe(self, raw):
         account, position = self._state("account"), self._state("position")
         q, error = self._quote(raw)
@@ -562,6 +583,7 @@ class PaperBroker:
             # Never run daily settlement or mark a stranded expired holding from
             # a stale book, a later main contract, or an unofficial final price.
             return account, position, q, None, expiry_error
+        flat_eligible = self._flat_guard(account, position, None if error else _dt(q["datetime"]))
         if error:
             self._event("quote_rejected", error, {"symbol": q.get("symbol"), "quote_time": q.get("datetime")},
                         "quote:" + hashlib.sha256(_dump({"q": q, "error": error}).encode()).hexdigest())
@@ -581,6 +603,8 @@ class PaperBroker:
         risk_action = None
         if position and q["symbol"] == position["symbol"]:
             trigger = position.get("pending_exit")
+            if trigger == "flat" and not flat_eligible:
+                trigger = None
             last, stop, target = q["last_price"], _d(position["stop_loss"]), _d(position.get("take_profit"))
             if position.get("stop_effective_after") == q["datetime"]:
                 stop = _d(position.get("prior_stop_for_tick"), stop)
@@ -590,12 +614,13 @@ class PaperBroker:
                     trigger = "stop_loss"
                 elif self._account_view(account, position)["available"] < ZERO:
                     trigger = "margin_shortfall"
-            if not trigger and target is not None and ((side == "long" and last >= target) or (side == "short" and last <= target)):
+            if trigger in {None, "flat"} and target is not None and ((side == "long" and last >= target) or (side == "short" and last <= target)):
                 trigger = "take_profit"
             if trigger:
                 position["pending_exit"] = trigger
                 messages = {"stop_loss": "程序止损已触发，按首个可成交盘口平仓；实际亏损可能超过计划值。",
                             "take_profit": "程序止盈已触发，按首个可成交盘口平仓。",
+                            "flat": "已到收盘前平仓时间，按持仓合约的首个可成交盘口平仓。",
                             "margin_shortfall": "保证金余量不足，程序尝试按首个可成交盘口平仓。",
                             "contract_expiry": "合约临近到期，程序按持仓实际合约的首个可成交盘口平仓。"}
                 reason = messages.get(trigger, "程序保护性平仓。")
@@ -623,7 +648,9 @@ class PaperBroker:
         favorable = best - entry if long else entry - best
         if favorable < distance:
             return
-        candidate = best - distance if long else best + distance
+        spec = adopted_spec(position["strategy_version"])
+        trail = distance * _d(spec["value"]) if spec and spec["kind"] == "trail" else distance
+        candidate = best - trail if long else best + trail
         candidate = (candidate / tick).to_integral_value(rounding=ROUND_FLOOR if long else ROUND_CEILING) * tick
         improves = candidate > stop if long else candidate < stop
         if improves:
@@ -726,6 +753,13 @@ class PaperBroker:
             version = decision.get("strategy_version")
             if not isinstance(version, str) or not version.strip():
                 return self._blocked(decision, q, "开仓必须提供可追溯的策略版本。", account, position)
+            spec = adopted_spec(version)
+            if spec and spec["kind"] in {"cutoff", "flat"}:
+                current = max(self._now(), _dt(q["datetime"]))
+                if current.hour * 60 + current.minute >= spec["value"]:
+                    hour, minute = divmod(spec["value"], 60)
+                    return self._blocked(decision, q, f"{spec['name']}规则从{hour:02d}:{minute:02d}起停止新开仓。",
+                                         account, position)
             buy = action == "open_long"
             price, fill_error = self._fill_price(q, buy, self.costs, decision.get("limit_price"))
             if fill_error:
@@ -746,12 +780,18 @@ class PaperBroker:
                 except (ValueError, KeyError, TypeError):
                     return self._blocked(decision, q, "规则保护计划校验失败。", account, position)
                 decision = {**decision, "stop_loss": stop_price, "take_profit": target_price}
+            win_wait = spec["value"] if spec and spec["kind"] == "cooldown" else 0
+            if rule_plan is not None or win_wait:
                 last_row = self._db.execute("SELECT payload FROM paper_trades ORDER BY id DESC LIMIT 1").fetchone()
                 last_trade = json.loads(last_row[0]) if last_row else {}
                 closed_at = _dt(last_trade.get("quote_time"))
-                if (last_trade.get("action") == "close" and _d(last_trade.get("net_pnl"), ZERO) < ZERO
-                        and closed_at and (_dt(q["datetime"]) - closed_at).total_seconds() < policy["loss_cooldown_minutes"] * 60):
-                    return self._blocked(decision, q, f"亏损后冷却{policy['loss_cooldown_minutes']}分钟，等待下一次规则检查。", account, position)
+                if last_trade.get("action") == "close" and closed_at:
+                    net = _d(last_trade.get("net_pnl"), ZERO)
+                    elapsed = (_dt(q["datetime"]) - closed_at).total_seconds()
+                    if rule_plan is not None and net < ZERO and elapsed < policy["loss_cooldown_minutes"] * 60:
+                        return self._blocked(decision, q, f"亏损后冷却{policy['loss_cooldown_minutes']}分钟，等待下一次规则检查。", account, position)
+                    if win_wait and net > ZERO and elapsed < win_wait * 60:
+                        return self._blocked(decision, q, f"盈利后冷却{win_wait}分钟，等待下一次规则检查。", account, position)
             stop = _d(decision.get("stop_loss"))
             target = _d(decision.get("take_profit"))
             tick, multiplier = q["price_tick"], q["volume_multiple"]

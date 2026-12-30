@@ -68,7 +68,7 @@ def bars_snapshot(frame, duration: int, current: dt.datetime | None = None) -> l
     return result
 
 
-def market_worker(holding_symbol: str | None = None) -> int:
+def market_worker(holding_symbol: str | None = None, trial_symbol: str | None = None) -> int:
     """Write only safe JSON to stdout; authentication/logging remains isolated."""
     original_stdout = sys.stdout
 
@@ -102,6 +102,9 @@ def market_worker(holding_symbol: str | None = None) -> int:
                 focus = holding_symbol if holding_symbol and CONTRACT.fullmatch(holding_symbol) else active_symbol
                 quote = api.get_quote(focus)
                 active_quote = api.get_quote(active_symbol)
+                previous_symbol = trial_symbol if trial_symbol and CONTRACT.fullmatch(trial_symbol) else None
+                previous = (api.get_quote(previous_symbol)
+                            if previous_symbol and previous_symbol != active_symbol else None)
                 length = min(10000, max(300, int(config.get("market", {}).get("history_bars", 2400))))
                 bars1 = api.get_kline_serial(focus, 60, data_length=length)
                 bars5 = api.get_kline_serial(focus, 300, data_length=max(600, length // 5))
@@ -111,6 +114,7 @@ def market_worker(holding_symbol: str | None = None) -> int:
                     api.wait_update(deadline=time.time() + 1)
                     mapped = str(getattr(main, "underlying_symbol", ""))
                     if CONTRACT.fullmatch(mapped) and mapped != active_symbol:
+                        previous_symbol, previous = active_symbol, active_quote
                         active_symbol = mapped
                         active_quote = api.get_quote(active_symbol)
                         if not holding_symbol:
@@ -129,6 +133,7 @@ def market_worker(holding_symbol: str | None = None) -> int:
                         "main_symbol": active_symbol,
                         "quote": snap,
                         "active_quote": quote_snapshot(active_quote, active_symbol),
+                        "previous_quote": quote_snapshot(previous, previous_symbol) if previous is not None else None,
                         "bars_1m": bars_snapshot(bars1, 60),
                         "bars_5m": bars_snapshot(bars5, 300),
                         "last_received_at": iso_now(),
@@ -156,6 +161,7 @@ class MarketFeed:
         self._restart = threading.Event()
         self._process = None
         self._holding_symbol = None
+        self.trial_symbol = None
         self._last_packet = 0.0
         self._last_cache = 0.0
         self._state = {"status": "disconnected", "quote": None, "bars_1m": [], "bars_5m": [], "error": None}
@@ -232,6 +238,8 @@ class MarketFeed:
             arguments = [sys.executable, "-m", "futures_app.feed", "--worker"]
             if self._holding_symbol:
                 arguments.extend(["--holding-symbol", self._holding_symbol])
+            if self.trial_symbol:
+                arguments.extend(["--trial-symbol", self.trial_symbol])
             with self._lock:
                 self._state["status"] = "connecting" if attempts == 0 else "reconnecting"
                 self._last_packet = time.monotonic()
@@ -267,6 +275,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--holding-symbol")
+    parser.add_argument("--trial-symbol")
     args = parser.parse_args()
     if args.worker:
-        raise SystemExit(market_worker(args.holding_symbol))
+        raise SystemExit(market_worker(args.holding_symbol, args.trial_symbol))

@@ -97,6 +97,9 @@
     "request_timeout_seconds": 10,
     "max_observation_age_hours": 120
   },
+  "trials": {
+    "enabled": true
+  },
   "evolution": {
     "enabled": false,
     "minimum_historical_bars": 600,

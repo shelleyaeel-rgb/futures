@@ -114,7 +114,13 @@ def make_server(service, host: str = "127.0.0.1", port: int = 8765):
                 raw = self.rfile.read(length)
                 self._body_consumed = True
                 data = json.loads(raw)
-                if not isinstance(data, dict) or set(data) != {"action"} or data["action"] not in {"start", "pause", "close", "analyze", "review", "check", "shutdown"}:
+                if (isinstance(data, dict) and set(data) == {"action", "id", "token"}
+                        and data["action"] in ("adopt", "restore")
+                        and isinstance(data["id"], str) and isinstance(data["token"], str)):
+                    self.send(200, service.control(data["action"], trial_id=data["id"], token=data["token"]))
+                    return
+                if (not isinstance(data, dict) or set(data) != {"action"} or not isinstance(data["action"], str)
+                        or data["action"] not in {"start", "pause", "close", "analyze", "review", "check", "shutdown", "backtest"}):
                     self.send(400, {"error": "invalid_action"})
                     return
                 if data["action"] == "shutdown":

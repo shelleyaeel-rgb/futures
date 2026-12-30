@@ -13,8 +13,9 @@ class StubService:
     def state(self):
         return {"mode": "local_simulation", "position": None}
 
-    def control(self, action):
+    def control(self, action, **kwargs):
         self.actions.append(action)
+        self.last_args = kwargs
         return {"status": "ok", "message": action}
 
 
@@ -68,6 +69,19 @@ class WebTests(unittest.TestCase):
         headers = {"Content-Type": "application/json", "Origin": f"http://{self.host}", "X-CSRF-Token": token}
         self.assertEqual(self.request("/api/control", "POST", headers, '{"action":"reset_account"}')[0], 400)
         self.assertEqual(self.service.actions, [])
+
+    def test_trial_changes_require_specific_fields_and_csrf(self):
+        headers = {"Content-Type": "application/json", "Origin": f"http://{self.host}"}
+        change = json.dumps({"action": "adopt", "id": "cooldown", "token": "sample"})
+        self.assertEqual(self.request("/api/control", "POST", headers, change)[0], 403)
+        headers["X-CSRF-Token"] = json.loads(self.request("/api/bootstrap")[1])["csrf_token"]
+        for payload in ({"action": "adopt"}, {"action": "restore", "token": "sample"},
+                        {"action": "backtest", "id": "base"}, {"action": "adopt", "id": [], "token": ""}):
+            self.assertEqual(self.request("/api/control", "POST", headers, json.dumps(payload))[0], 400)
+        self.assertEqual(self.request("/api/control", "POST", headers, '{"action":"backtest"}')[0], 200)
+        self.assertEqual(self.request("/api/control", "POST", headers, change)[0], 200)
+        self.assertEqual(self.service.actions, ["backtest", "adopt"])
+        self.assertEqual(self.service.last_args, {"trial_id": "cooldown", "token": "sample"})
 
 
 if __name__ == "__main__":

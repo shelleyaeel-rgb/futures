@@ -25,8 +25,14 @@ class CalendarTests(unittest.TestCase):
             result = self.calendar.context(dt.datetime(2026, 10, 30, hour, 0, tzinfo=CHINA))
             self.assertFalse(result["session_open"])
 
-    def test_uncovered_calendar_never_promises_a_session(self):
+    def test_2027_exchange_dates(self):
         result = self.calendar.context(dt.datetime(2027, 1, 4, 10, 0, tzinfo=CHINA))
+        self.assertTrue(result["session_open"])
+        for month, day in [(1, 1), (2, 12), (2, 14), (4, 5), (5, 5), (6, 9), (9, 15), (10, 7)]:
+            self.assertFalse(self.calendar.is_trading_day(dt.date(2027, month, day)))
+
+    def test_uncovered_calendar_never_promises_a_session(self):
+        result = self.calendar.context(dt.datetime(2028, 1, 4, 10, 0, tzinfo=CHINA))
         self.assertFalse(result["session_open"])
         self.assertFalse(result["calendar_verified"])
         self.assertEqual(result["known_events_status"], "unknown")
